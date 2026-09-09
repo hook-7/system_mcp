@@ -40,13 +40,13 @@ function Stop-ServiceTree {
   while([DateTime]::UtcNow -lt $deadline){if(-not(Get-NetTCPConnection -LocalPort 8765 -State Listen -ErrorAction SilentlyContinue)){return};Start-Sleep -Milliseconds 300}
   throw 'Service listener did not stop'
 }
-function Verify-Service {
+function Verify-Service([string]$ExpectedVersion) {
   $expectedServer=[IO.Path]::GetFullPath((Join-Path $Destination 'src\server.mjs'))
   $expectedSupervisor=[IO.Path]::GetFullPath((Join-Path $Destination 'runtime\supervisor.mjs'))
   $deadline=[DateTime]::UtcNow.AddSeconds(45)
   while([DateTime]::UtcNow -lt $deadline){
     $h=Health
-    if($h -and $h.ok -and -not $h.degraded -and $h.audit_healthy){
+    if($h -and $h.ok -and -not $h.degraded -and $h.audit_healthy -and $h.version -eq $ExpectedVersion){
       $server=Get-CimInstance Win32_Process -Filter "ProcessId=$($h.pid)" -ErrorAction SilentlyContinue
       $supervisor=if($server){Get-CimInstance Win32_Process -Filter "ProcessId=$($server.ParentProcessId)" -ErrorAction SilentlyContinue}else{$null}
       $tunConn=Get-NetTCPConnection -LocalPort 8766 -State Listen -ErrorAction SilentlyContinue
@@ -62,9 +62,9 @@ function Verify-Service {
   }
   throw 'Deployed service did not become fully healthy'
 }
-function Start-And-Verify {
+function Start-And-Verify([string]$ExpectedVersion) {
   Start-ScheduledTask -TaskName $TaskName
-  return Verify-Service
+  return Verify-Service $ExpectedVersion
 }
 
 if(-not(Test-Path (Join-Path $Source '.git'))){throw 'Actions checkout is not a Git worktree'}
@@ -77,12 +77,9 @@ if($sourceHead -ne $CommitSha){throw "Source HEAD $sourceHead does not match req
 $dirty=Git $Destination @('status','--porcelain','--untracked-files=no')
 if(@($dirty | Where-Object {$_ -and $_.Trim()}).Count -gt 0){throw 'Live repository has tracked local modifications; refusing automatic deployment'}
 $oldHead=([string](Git $Destination @('rev-parse','HEAD') | Select-Object -Last 1)).Trim()
+$targetVersion=(Get-Content -LiteralPath (Join-Path $Source 'package.json') -Raw | ConvertFrom-Json).version
+$oldVersion=(Get-Content -LiteralPath (Join-Path $Destination 'package.json') -Raw | ConvertFrom-Json).version
 
-if($oldHead -eq $CommitSha){
-  $h=Verify-Service
-  @{deployed=$false;already_current=$true;commit=$CommitSha;pid=$h.pid}|ConvertTo-Json -Compress
-  exit 0
-}
 
 # Import the exact Actions checkout commit locally. No GitHub/SSH credentials are needed here.
 Git $Destination @('fetch','--quiet','--no-tags',$Source,$CommitSha) | Out-Null
@@ -93,7 +90,7 @@ try {
   Git $Destination @('reset','--hard',$CommitSha) | Out-Null
   Push-Location $Destination
   try {& $npm ci --no-audit --no-fund; if($LASTEXITCODE -ne 0){throw 'npm ci failed in deployment destination'}} finally {Pop-Location}
-  $h=Start-And-Verify
+  $h=Start-And-Verify $targetVersion
   @{deployed=$true;commit=$CommitSha;previous_commit=$oldHead;pid=$h.pid}|ConvertTo-Json -Compress
 } catch {
   $reason=$_.Exception.Message
@@ -101,6 +98,6 @@ try {
   Git $Destination @('reset','--hard',$oldHead) | Out-Null
   Push-Location $Destination
   try {& $npm ci --no-audit --no-fund; if($LASTEXITCODE -ne 0){throw 'npm ci failed while rolling back'}} finally {Pop-Location}
-  $oldHealth=Start-And-Verify
+  $oldHealth=Start-And-Verify $oldVersion
   throw "Deployment failed and rolled back to $oldHead (PID $($oldHealth.pid)): $reason"
 }

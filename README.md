@@ -102,7 +102,7 @@ After HTTP startup, this server connects the following child MCP in the backgrou
 
 Chrome MCP intentionally stays on `latest`. Connection failure leaves native tools operational. Connection attempts time out after 30 seconds and retry after 1, 2, 4, 8, 16, then at most 30 seconds. Tool discovery follows pagination and refreshes after reconnects and upstream list-change notifications. During an outage, known Chrome definitions remain advertised and calls return `CHROME_UNAVAILABLE`; previously sent actions are not replayed.
 
-`/healthz` reports `chrome.status`, `desktop_worker`, queue depths, audit health and uptime. `degraded: true` describes partial availability; Chrome failure alone does not restart the HTTP service. `ok` describes native service/audit availability, not a verified browser connection or tunnel round trip.
+`/healthz` keeps the legacy `chrome`, `desktop_worker`, `queues`, and `audit_healthy` fields and also reports `components` plus `degraded_components`. Components identify audit, Chrome, on-demand desktop, and command health independently; an idle desktop worker is healthy, while a recorded desktop failure is `faulted` until the worker starts successfully again. `degraded: true` describes partial availability, while `ok` describes critical native service/audit availability. Tunnel health remains an external deployment/operations check rather than an MCP-internal component.
 
 After deploying or changing `skills/browser-cdp-first/SKILL.md`, run **Scan Tools** in the ChatGPT plugin editor. Imported MCP skills are version snapshots, so changing the server file alone does not update an existing plugin draft.
 

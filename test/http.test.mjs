@@ -50,6 +50,16 @@ test.before(async () => {
   assert.equal(health.ok, true);
     assert.equal(health.sessions, 0);
     assert.equal(health.chrome_devtools_tools, 1);
+    assert.equal(health.degraded, false);
+    assert.deepEqual(health.degraded_components, []);
+    assert.equal(health.components.audit.status, 'healthy');
+    assert.equal(health.components.chrome.status, 'connected');
+    assert.equal(health.components.desktop.status, 'idle');
+    assert.equal(health.components.desktop.healthy, true);
+    assert.equal(health.components.desktop.mode, 'on-demand');
+    assert.equal(health.components.command.status, 'ready');
+    assert.equal(health.components.command.healthy, true);
+    assert.equal(health.components.command.queue.closed, false);
 });
 
 test.after(async () => {
@@ -260,6 +270,10 @@ test('Chrome child loss leaves HTTP/native tools operational and restores the br
     const health = await (await fetch(`${URL_BASE}/healthz`)).json();
     assert.equal(health.ok, true); assert.equal(health.degraded, true);
     assert.equal(health.chrome_devtools_tools, 1);
+    assert.ok(health.degraded_components.includes('chrome'));
+    assert.equal(health.components.chrome.healthy, false);
+    assert.equal(health.components.command.healthy, true);
+    assert.equal(health.components.desktop.healthy, true);
     const unavailable = await client.callTool({ name: 'chrome_devtools_echo', arguments: { message: 'not-replayed' } });
     assert.equal(JSON.parse(unavailable.content[0].text).error, 'CHROME_UNAVAILABLE');
     const command = await client.callTool({ name: 'run_command', arguments: { command: 'echo native-alive' } });
@@ -279,10 +293,17 @@ test('audit failure prevents actions, changes health and recovers after repair',
       const result = await client.callTool({ name: 'run_command', arguments: { command: 'echo should-not-execute' } });
       assert.equal(JSON.parse(result.content[0].text).error, 'AUDIT_UNAVAILABLE');
     });
-    assert.equal((await (await fetch(`${URL_BASE}/healthz`)).json()).audit_healthy, false);
+    const failedHealth = await (await fetch(`${URL_BASE}/healthz`)).json();
+    assert.equal(failedHealth.audit_healthy, false);
+    assert.equal(failedHealth.ok, false);
+    assert.equal(failedHealth.components.audit.status, 'unhealthy');
+    assert.ok(failedHealth.degraded_components.includes('audit'));
   } finally { await rm(auditDirectory, { force: true }); await rename(backup, auditDirectory); }
   await withClient(client => client.callTool({ name: 'chrome_devtools_echo', arguments: { message: 'audit-recovered' } }));
-  assert.equal((await (await fetch(`${URL_BASE}/healthz`)).json()).audit_healthy, true);
+  const recoveredHealth = await (await fetch(`${URL_BASE}/healthz`)).json();
+  assert.equal(recoveredHealth.audit_healthy, true);
+  assert.equal(recoveredHealth.components.audit.status, 'healthy');
+  assert.equal(recoveredHealth.degraded_components.includes('audit'), false);
 });
 
 test("refuses non-loopback listener configuration", async () => {

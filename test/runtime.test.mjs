@@ -38,7 +38,9 @@ test('bounded queue executes up to the configured concurrency', async () => {
   assert.equal(queue.state.waiting, 3);
   assert.deepEqual(await Promise.all(tasks), [0, 1, 2, 3, 4, 5]);
   assert.equal(maxRunning, 3);
-  assert.deepEqual(queue.state, { active: false, active_count: 0, concurrency: 3, waiting: 0 });
+  assert.deepEqual(queue.state, { active: false, active_count: 0, concurrency: 3, waiting: 0, closed: false });
+  queue.close();
+  assert.equal(queue.state.closed, true);
 });
 test('log rotation serializes writers, bounds history and recovers after write failure', async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'control-log-'));
@@ -69,7 +71,11 @@ test('command capture drains large output with bounded retained memory and UTF-8
 test('worker reuses its process, converts wheel bits and recovers after process loss', async () => {
   const worker = new DesktopWorker();
   try {
+    worker.recordFailure('DESKTOP_WORKER_LOST');
+    assert.equal(worker.state.last_error, 'DESKTOP_WORKER_LOST');
+    assert.match(worker.state.last_failure_at, /^\d{4}-\d{2}-\d{2}T/);
     for (const [delta, bits] of [[120, 120], [-120, 4294967176], [0, 0]]) assert.equal((await worker.call('wheel_bits', { delta })).bits, bits);
+    assert.equal(worker.state.last_error, null);
     assert.equal(worker.state.restarts, 1);
     await worker.reset();
     assert.equal((await worker.call('wheel_bits', { delta: -1 })).bits, 4294967295);

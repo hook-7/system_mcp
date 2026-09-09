@@ -294,14 +294,37 @@ function normalizeConnectorToolNames(body) {
   return body;
 }
 
+function healthSnapshot() {
+  const shuttingDown = shutdownController.signal.aborted;
+  const chromeState = chrome.state;
+  const desktopState = desktopWorker.state;
+  const desktopQueueState = desktopQueue.state;
+  const commandQueueState = commandQueue.state;
+  const desktopStatus = desktopState.last_error ? 'faulted' : (desktopState.status === 'stopped' ? 'idle' : desktopState.status);
+  const components = {
+    audit: { status: auditLog.healthy ? 'healthy' : 'unhealthy', healthy: auditLog.healthy, critical: true },
+    chrome: { status: chromeState.status, healthy: chromeState.status === 'connected', critical: false, tools: chromeState.tools, reconnects: chromeState.reconnects },
+    desktop: {
+      status: desktopStatus, healthy: !shuttingDown && !desktopState.last_error && !desktopQueueState.closed, critical: false, mode: 'on-demand',
+      worker_status: desktopState.status, pid: desktopState.pid, restarts: desktopState.restarts, last_error: desktopState.last_error,
+      last_failure_at: desktopState.last_failure_at, queue: desktopQueueState,
+    },
+    command: { status: shuttingDown || commandQueueState.closed ? 'stopped' : 'ready', healthy: !shuttingDown && !commandQueueState.closed, critical: true, queue: commandQueueState },
+  };
+  const degradedComponents = Object.entries(components).filter(([, state]) => !state.healthy).map(([name]) => name);
+  return {
+    ok: !shuttingDown && components.audit.healthy && components.command.healthy, server: SERVER.name, version: SERVER.version, pid: process.pid,
+    transport: 'streamable-http-stateless', sessions: 0, chrome_devtools_tools: chrome.tools.length,
+    degraded: degradedComponents.length > 0, degraded_components: degradedComponents, components,
+    chrome: chromeState, desktop_worker: desktopState, queues: { desktop: desktopQueueState, command: commandQueueState }, audit_healthy: auditLog.healthy,
+    uptime_ms: Date.now() - startedAt,
+  };
+}
+
 const app = createMcpExpressApp({ host: HOST });
 
 app.get("/healthz", (_req, res) => {
-  res.json({ ok: auditLog.healthy && !shutdownController.signal.aborted, server: SERVER.name, version: SERVER.version, pid: process.pid,
-    transport: 'streamable-http-stateless', sessions: 0, chrome_devtools_tools: chrome.tools.length,
-    degraded: chrome.status !== 'connected' || !auditLog.healthy, chrome: chrome.state, desktop_worker: desktopWorker.state,
-    queues: { desktop: desktopQueue.state, command: commandQueue.state }, audit_healthy: auditLog.healthy,
-    uptime_ms: Date.now() - startedAt });
+  res.json(healthSnapshot());
 });
 
 app.post("/mcp", async (req, res) => {

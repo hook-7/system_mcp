@@ -6,8 +6,11 @@ import { RUNTIME_DIR } from '../paths.mjs';
 import { failure } from './task-queue.mjs';
 
 export class DesktopWorker {
-  constructor() { this.child = null; this.pending = null; this.starting = null; this.restarts = 0; this.stopping = false; }
-  get state() { return { status: this.child ? (this.starting ? 'starting' : 'ready') : 'stopped', pid: this.child?.pid || null, restarts: this.restarts }; }
+  constructor() { this.child = null; this.pending = null; this.starting = null; this.restarts = 0; this.stopping = false; this.lastError = null; this.lastFailureAt = null; }
+  get state() { return { status: this.child ? (this.starting ? 'starting' : 'ready') : 'stopped', pid: this.child?.pid || null, restarts: this.restarts, last_error: this.lastError, last_failure_at: this.lastFailureAt }; }
+  recordFailure(code) { this.lastError = code; this.lastFailureAt = new Date().toISOString(); }
+  clearFailure() { this.lastError = null; }
+
   async start() {
     if (this.stopping) throw failure('SHUTTING_DOWN');
     if (this.starting) return this.starting;
@@ -16,7 +19,7 @@ export class DesktopWorker {
       const child = spawn(powershell, [...psArgs, '-File', path.join(RUNTIME_DIR, 'control.ps1'), '-Worker'], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
       this.child = child; this.restarts++;
       let buffer = '', ready = false;
-      const timer = setTimeout(() => { reject(failure('DESKTOP_START_TIMEOUT')); void this.reset(); }, 15_000);
+      const timer = setTimeout(() => { this.recordFailure('DESKTOP_START_TIMEOUT'); reject(failure('DESKTOP_START_TIMEOUT')); void this.reset(); }, 15_000);
       child.stdout.setEncoding('utf8'); child.stderr.resume(); child.stdin.on('error', () => {});
       child.stdout.on('data', chunk => {
         buffer += chunk;
@@ -26,7 +29,7 @@ export class DesktopWorker {
           const line = buffer.slice(0, end); buffer = buffer.slice(end + 1);
           let message;
           try { message = JSON.parse(line); } catch { void this.reset(); return; }
-          if (message.ready) { ready = true; clearTimeout(timer); resolve(); continue; }
+          if (message.ready) { ready = true; this.clearFailure(); clearTimeout(timer); resolve(); continue; }
           if (message.id === this.pending?.id) {
             if (message.error) this.pending.reject(failure(message.error)); else this.pending.resolve(message.result);
           }
@@ -34,6 +37,8 @@ export class DesktopWorker {
       });
       const lost = () => {
         clearTimeout(timer);
+        const code = ready ? 'DESKTOP_WORKER_LOST' : 'DESKTOP_START_FAILED';
+        this.recordFailure(code);
         if (this.child === child) { this.child = null; this.pending?.reject(failure('DESKTOP_WORKER_LOST', 'Desktop worker lost; action may be partially completed. Do not replay automatically.')); }
         if (!ready) reject(failure('DESKTOP_START_FAILED'));
       };
@@ -64,10 +69,12 @@ export class DesktopWorker {
       });
     } catch (error) {
       if (error.code === 'DESKTOP_WORKER_LOST') interrupted = error.code;
+      if (error.code?.startsWith('DESKTOP_')) this.recordFailure(error.code);
       throw error;
     } finally {
       this.pending?.cleanup(); this.pending = null;
       if (interrupted) {
+        if (interrupted?.startsWith('DESKTOP_')) this.recordFailure(interrupted);
         await this.reset();
         const keys = action === 'press_keys' ? args.keys : [];
         const button = ['click_mouse', 'drag_mouse'].includes(action) ? args.button : undefined;

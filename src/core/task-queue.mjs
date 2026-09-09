@@ -20,6 +20,7 @@ export class TaskQueue {
       active_count: this.activeCount,
       concurrency: this.concurrency,
       waiting: this.pending.length,
+      closed: this.closed,
     };
   }
   run(task, { signal, timing = {} } = {}) {
