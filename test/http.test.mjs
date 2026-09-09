@@ -48,6 +48,8 @@ test.before(async () => {
   serverProcess.stderr.on("data", chunk => { output += chunk; });
   const health = await waitForHealth();
   assert.equal(health.ok, true);
+    const packageMetadata = JSON.parse((await readFile(path.join(ROOT, 'package.json'), 'utf8')).replace(/^\uFEFF/, ''));
+    assert.equal(health.version, packageMetadata.version);
     assert.equal(health.sessions, 0);
     assert.equal(health.chrome_devtools_tools, 1);
     assert.equal(health.degraded, false);

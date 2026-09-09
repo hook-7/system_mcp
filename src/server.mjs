@@ -18,8 +18,9 @@ import { RotatingLog } from './core/rotating-log.mjs';
 import { runCommand, startJobGuard } from './core/processes.mjs';
 import { PROJECT_ROOT } from './paths.mjs';
 
-const SERVER = { name: "windows-computer-control", version: "1.1.1" };
 const ROOT = PROJECT_ROOT;
+const packageMetadata = JSON.parse((await readFile(path.join(ROOT, "package.json"), "utf8")).replace(/^\uFEFF/, ""));
+const SERVER = { name: "windows-computer-control", version: packageMetadata.version };
 const BROWSER_SKILL_PATH = path.join(ROOT, "skills", "browser-cdp-first", "SKILL.md");
 const BROWSER_SKILL_URI = "skill://windows-computer-control/browser-cdp-first/SKILL.md";
 const AUDIT_DIR = process.env.WINDOWS_COMPUTER_AUDIT_DIR || path.join(process.env.LOCALAPPDATA || tmpdir(), "OpenAI", "windows-computer-control");
