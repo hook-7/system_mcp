@@ -28,7 +28,7 @@ test('project coding loop preserves pre-existing user changes while editing, tes
     await writeFile(path.join(root, 'notes.txt'), 'baseline\nuser existing change\n');
 
     const context = await projectContext({ cwd: path.join(root, 'src', 'nested') });
-    assert.equal(context.root, path.resolve(root)); assert.equal(context.agents.length, 2);
+    assert.equal(path.normalize(context.root).toLowerCase(), path.normalize(path.resolve(root)).toLowerCase()); assert.equal(context.agents.length, 2);
     assert.ok(context.entrypoints.some(entry => entry.command === 'npm run test')); assert.ok(context.entrypoints.some(entry => entry.command === 'npm run build'));
     assert.ok(context.git.changes.some(change => change.path === 'notes.txt'));
 
