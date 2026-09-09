@@ -6,5 +6,6 @@
     "license":  "Apache-2.0",
     "notice":  "NOTICE",
     "adapted_skill":  "skills/planning/SKILL.md",
-    "synced_at":  "2026-09-09"
+    "synced_at":  "2026-09-09",
+    "digest_normalization":  "lf"
 }

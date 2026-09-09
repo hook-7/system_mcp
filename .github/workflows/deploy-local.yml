@@ -23,6 +23,11 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Configure toolchain
+        shell: powershell
+        run: |
+          [IO.File]::AppendAllText($env:GITHUB_PATH, "C:\Users\war7n\Documents\nodejs`r`n", [Text.UTF8Encoding]::new($false))
+
       - name: Environment
         shell: powershell
         run: |

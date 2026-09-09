@@ -42,6 +42,7 @@ try {
     commit=$Commit.ToLowerInvariant()
     source_path=$SourcePath
     sha256=$Hash
+    digest_normalization='lf'
     license='Apache-2.0'
     notice='NOTICE'
     adapted_skill='skills/planning/SKILL.md'

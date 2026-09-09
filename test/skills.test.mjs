@@ -34,7 +34,9 @@ test('pinned Codex plan snapshot, license and notice match recorded source metad
   const plan = await readFile(path.join(thirdParty, 'plan.md'));
   assert.equal(source.commit, '6bfc58a688a73c287da51797d99c3345caecbae8');
   assert.equal(source.source_path, 'codex-rs/collaboration-mode-templates/templates/plan.md');
-  assert.equal(source.sha256, createHash('sha256').update(plan).digest('hex'));
+  const normalizedPlan = Buffer.from(plan.toString('utf8').replace(/\r\n/g, '\n'), 'utf8');
+  assert.equal(source.digest_normalization, 'lf');
+  assert.equal(source.sha256, createHash('sha256').update(normalizedPlan).digest('hex'));
   assert.match(await readFile(path.join(thirdParty, 'LICENSE'), 'utf8'), /Apache License/);
   assert.match(await readFile(path.join(thirdParty, 'NOTICE'), 'utf8'), /OpenAI Codex/);
 });
