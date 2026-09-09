@@ -13,9 +13,16 @@ $npm=(Get-Command npm.cmd -ErrorAction Stop).Source
 $taskkill=Join-Path $env:SystemRoot 'System32\taskkill.exe'
 
 function Git([string]$cwd,[string[]]$argv){
-  $out=& $git -C $cwd @argv 2>&1
-  if($LASTEXITCODE -ne 0){throw "git $($argv -join ' ') failed: $($out -join ' ')"}
-  return @($out)
+  $previous=$ErrorActionPreference
+  try {
+    $ErrorActionPreference='Continue'
+    $out=& $git -C $cwd @argv 2>&1
+    $code=$LASTEXITCODE
+  } finally {
+    $ErrorActionPreference=$previous
+  }
+  if($code -ne 0){throw "git $($argv -join ' ') failed: $($out -join ' ')"}
+  return @($out | ForEach-Object { $_.ToString() })
 }
 function Health {
   try{return Invoke-RestMethod 'http://127.0.0.1:8765/healthz' -TimeoutSec 2}catch{return $null}
@@ -78,7 +85,7 @@ if($oldHead -eq $CommitSha){
 }
 
 # Import the exact Actions checkout commit locally. No GitHub/SSH credentials are needed here.
-Git $Destination @('fetch','--no-tags',$Source,$CommitSha) | Out-Null
+Git $Destination @('fetch','--quiet','--no-tags',$Source,$CommitSha) | Out-Null
 Git $Destination @('cat-file','-e',"$CommitSha^{commit}") | Out-Null
 
 Stop-ServiceTree
