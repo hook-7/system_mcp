@@ -1,24 +1,36 @@
-# Proposed project structure
+# Project structure and migration status
 
-This directory is a non-live preview. The currently deployed service still runs from the original `windows-computer-control` directory.
+This directory is the live project root deployed by the `OpenAI Windows Computer Control` scheduled task:
 
-## Layout
+`C:\Users\war7n\Documents\ChatGPT\system_mcp`
 
-- `src/` - HTTP MCP entrypoint and core Node.js implementation.
-- `src/core/` - desktop, process, queue, logging, and Chrome proxy modules.
-- `src/paths.mjs` - centralized project/runtime path definitions.
+The earlier preview/original `windows-computer-control` and `windows-computer-control-restructured` directories were retired after validation. Do not use them as deployment targets.
+
+## Current layout
+
+- `src/` - Streamable HTTP MCP entrypoint and Node.js implementation.
+- `src/core/` - desktop/process/queue/logging, Chrome proxy, coding file tools, reconnectable jobs, project/Git context, and Skill registry.
+- `src/paths.mjs` - centralized project/runtime paths.
 - `runtime/` - supervisor, command runner, Windows desktop worker, job guard, and hidden launcher.
-- `ops/` - installation, deployment, tunnel configuration, and maintenance scripts.
-- `ops/validation/` - live/deployed validation helpers.
-- `skills/` - MCP skills/resources.
-- `fixtures/` - automated test and validation fixtures.
+- `ops/` - installation, deployment, tunnel configuration, maintenance, and validation scripts.
+- `skills/` - MCP skills/resources discovered dynamically by the Skill registry.
+- `third_party/codex-plan/` - pinned upstream Codex planning-template snapshot plus source metadata, Apache-2.0 license, and NOTICE.
+- `fixtures/` - automated test/validation fixtures.
 - `test/` - Node test suite.
 
-## Planned cutover
+## Current deployment model
 
-1. Preserve the current working deployment and its scheduled task.
-2. Copy this validated layout into the real project directory in one controlled change.
-3. Update the scheduled task with `ops/install-autostart.ps1`.
-4. Start the service and verify `/healthz` plus MCP `run_command`.
-5. Run automated tests and validation.
-6. Keep a rollback snapshot until the new layout has been stable.
+Pushes to `main` trigger `.github/workflows/deploy-local.yml` on the dedicated `YANGCHAO-PC-system-mcp` self-hosted runner. The workflow:
+
+1. checks out full Git history;
+2. installs dependencies and runs the complete test suite;
+3. invokes `ops/deploy-local.ps1` with the exact GitHub SHA;
+4. stops the live service tree, resets the live repository to that SHA, runs `npm ci`, and restarts the scheduled task;
+5. verifies the expected runtime version, MCP health, tunnel health/parentage, executable paths, and a real MCP `run_command` smoke test;
+6. rolls back to the previous commit if cutover verification fails.
+
+The deploy script refuses to overwrite tracked local modifications in the live repository.
+
+## Plugin refresh
+
+Tool and Skill discovery in a ChatGPT plugin is a client-side snapshot. After deploying changed tool schemas or files under `skills/`, run **Scan Tools** in the plugin editor and verify the imported tool/Skill set. Server-side deployment alone does not rewrite an existing plugin draft.

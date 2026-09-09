@@ -1,6 +1,6 @@
 ﻿{
     "name":  "windows-computer-control-http",
-    "version":  "1.1.2",
+    "version":  "1.2.0",
     "private":  true,
     "type":  "module",
     "description":  "Loopback-only Streamable HTTP MCP server for controlling the local Windows desktop.",

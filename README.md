@@ -1,6 +1,6 @@
 # Windows Computer Control — HTTP MCP
 
-A loopback-only Streamable HTTP MCP server that lets an OpenAI Secure MCP Tunnel control the logged-in Windows desktop, proxy the official Chrome DevTools MCP, and run bounded, non-interactive PowerShell or CMD commands.
+A loopback-only Streamable HTTP MCP server that gives ChatGPT an authorized Windows development environment: desktop control, Chrome DevTools, conflict-safe project file editing, Git/project inspection, bounded commands, and reconnectable build/test jobs.
 
 The server is HTTP-only. It does not contain a Codex stdio configuration or a local Codex plugin.
 
@@ -12,7 +12,7 @@ The server is HTTP-only. It does not contain a Codex stdio configuration or a lo
 - Desktop actions require an unlocked interactive Windows session. `run_command` remains available when the desktop is unavailable.
 - Desktop calls remain serialized. Command calls use bounded concurrency with 3 independent execution slots; up to 32 additional commands may wait and queued command calls expire after 10 seconds. Execution deadlines start after dequeueing. Cancellation removes queued work; interrupted actions are never replayed automatically.
 - Browser tools are discovered from and forwarded to the official `chrome-devtools-mcp` child process.
-- The MCP Skills extension exposes `browser-cdp-first`, which tells ChatGPT and Codex to prefer efficient `chrome_devtools_*` browser actions, then autonomously fall back to Windows visual, mouse, keyboard, and window tools when CDP cannot reach the required UI or is less efficient.
+- The MCP Skills extension automatically discovers bundled skills. The current set is `browser-cdp-first`, `software-engineering`, and `planning`; each skill and bundled resource is exposed with a SHA-256 digest.
 - Audit events are written to `%LOCALAPPDATA%\OpenAI\windows-computer-control\audit.jsonl`.
 - Command bodies and typed text are stored only as length and SHA-256. Invalid arguments and unknown-tool arguments are not logged. Raw child stderr and exception messages are not persisted.
 - Proxied browser arguments are audited only as argument-key names; values are not copied into the audit log.
@@ -48,13 +48,13 @@ Create a tunnel in [OpenAI Platform tunnel settings](https://platform.openai.com
 Save the runtime key as a current-user environment variable without placing it on the command line:
 
 ```powershell
-.\scripts\set-runtime-api-key.ps1
+.\ops\set-runtime-api-key.ps1
 ```
 
 Initialize the HTTP profile and run the official diagnostics:
 
 ```powershell
-.\scripts\setup-tunnel.ps1 -TunnelId tunnel_0123456789abcdef0123456789abcdef
+.\ops\setup-tunnel.ps1 -TunnelId tunnel_0123456789abcdef0123456789abcdef
 ```
 
 The profile is named `windows-computer-control`, targets `http://127.0.0.1:8765/mcp`, and exposes the tunnel-client operator UI on loopback port `8766`.
@@ -64,7 +64,7 @@ The profile is named `windows-computer-control`, targets `http://127.0.0.1:8765/
 Run this only after the tunnel profile and runtime key pass `doctor`:
 
 ```powershell
-.\scripts\install-autostart.ps1
+.\ops\install-autostart.ps1
 ```
 
 The scheduled task runs only for the logged-in user through Windows Script Host, so login does not create or depend on a terminal window. It starts the HTTP MCP, verifies its PID through `/healthz`, then starts `tunnel-client`; either process exiting causes the pair to restart. Windows Job Objects own service and command descendants so exits do not leave orphan helpers. Desktop actions share a hidden persistent PowerShell worker; each command has an independent bounded runner.
@@ -74,7 +74,7 @@ Service logs are stored at `%LOCALAPPDATA%\OpenAI\windows-computer-control\servi
 Remove the login task with:
 
 ```powershell
-.\scripts\uninstall-autostart.ps1
+.\ops\uninstall-autostart.ps1
 ```
 
 ## Connect ChatGPT
@@ -100,11 +100,11 @@ After HTTP startup, this server connects the following child MCP in the backgrou
 
 `-y` prevents `npx` from displaying an interactive installation prompt when the service starts. Omitting `--channel` makes the official child MCP target the currently installed stable Chrome channel.
 
-Chrome MCP intentionally stays on `latest`. Connection failure leaves native tools operational. Connection attempts time out after 30 seconds and retry after 1, 2, 4, 8, 16, then at most 30 seconds. Tool discovery follows pagination and refreshes after reconnects and upstream list-change notifications. During an outage, known Chrome definitions remain advertised and calls return `CHROME_UNAVAILABLE`; previously sent actions are not replayed.
+Chrome MCP intentionally stays on `latest`. Connection failure leaves native tools operational. Connection attempts time out after 30 seconds and retry after 1, 2, 4, 8, 16, then at most 30 seconds. Tool discovery follows pagination and refreshes after reconnects and upstream list-change notifications. Successful Chrome tool definitions are cached under `%LOCALAPPDATA%\OpenAI\windows-computer-control\chrome-tools.json`, so MCP restarts keep advertising the last-known `chrome_devtools_*` schemas while Chrome reconnects. On a first run with no cache, the supervisor gives Chrome a short discovery grace period before exposing the tunnel; if Chrome remains unavailable, native Windows tools still come online. During an outage, known Chrome definitions remain advertised and calls return `CHROME_UNAVAILABLE`; previously sent actions are not replayed.
 
 `/healthz` keeps the legacy `chrome`, `desktop_worker`, `queues`, and `audit_healthy` fields and also reports `components` plus `degraded_components`. Components identify audit, Chrome, on-demand desktop, and command health independently; an idle desktop worker is healthy, while a recorded desktop failure is `faulted` until the worker starts successfully again. `degraded: true` describes partial availability, while `ok` describes critical native service/audit availability. Tunnel health remains an external deployment/operations check rather than an MCP-internal component.
 
-After deploying or changing `skills/browser-cdp-first/SKILL.md`, run **Scan Tools** in the ChatGPT plugin editor. Imported MCP skills are version snapshots, so changing the server file alone does not update an existing plugin draft.
+After deploying any tool schema or file under `skills/`, run **Scan Tools** in the ChatGPT plugin editor. Imported MCP tools/skills are client-side snapshots, so changing the live server alone does not refresh an existing plugin draft.
 
 For Chrome 144 or newer, the preferred way to control the currently running Chrome profile is:
 
@@ -124,13 +124,29 @@ Remote debugging grants broad access to the selected Chrome profile, including s
 
 ## Tools
 
-The server exposes 13 native tools plus every tool dynamically advertised by `chrome-devtools-mcp`:
+The server exposes 24 built-in tools (13 Windows-control tools plus 11 coding/job tools) plus every tool dynamically advertised by `chrome-devtools-mcp`:
 
 - Read: `desktop_state`, `screenshot`, `list_windows`
 - Desktop input: `focus_window`, `move_mouse`, `click_mouse`, `drag_mouse`, `scroll_mouse`, `type_text`, `press_keys`
 - Launching: `launch_application`, `open_url`
 - Command line: `run_command`
 - Browser: every upstream tool is exposed as `chrome_devtools_<upstream name>` to avoid collisions; descriptions, JSON Schemas, annotations, results, and errors are otherwise forwarded unchanged
+
+### Coding files and long-running jobs
+
+`read_file` returns line ranges plus UTF-8/BOM/newline metadata and a SHA-256 file version. `apply_patch` requires that version for updates/deletes and refuses conflicts instead of overwriting newer content. File listing/search support glob/ignore rules and cursor pagination. Binary files are excluded from text editing; large reads are streamed and returned by line range.
+
+`start_job` is for non-interactive builds/tests that may exceed a single HTTP request. It returns a persistent job ID immediately and uses the same three command execution slots as `run_command`. HTTP disconnects do not cancel jobs. `read_job` resumes persisted logs by cursor; `cancel_job` kills the managed process tree. Job records/logs live under `%LOCALAPPDATA%\OpenAI\windows-computer-control\jobs`; logs are capacity-bounded and report truncation. A service shutdown terminates active jobs; unfinished records observed after restart are marked `interrupted` and are never replayed automatically.
+
+`project_context` reports the Git root/status, only the `AGENTS.md` files applicable from project root to the requested working directory, and discovered build/test entry points with their source files. `git_diff` is read-only and paginated.
+
+### Planning and software-engineering skills
+
+`software-engineering` guides an inspect → preserve existing changes → edit → validate → diff loop and does not default to commit/push/deploy. `planning` is activated by explicit planning intent; it permits non-mutating exploration, asks only material questions, and produces an implementation-ready Markdown plan. It is behavioral guidance rather than a server-side global read-only switch.
+
+The planning skill is adapted from the OpenAI Codex conversational plan template pinned in `third_party/codex-plan/SOURCE.json`. The exact upstream snapshot, source commit/path, SHA-256, Apache-2.0 license, and NOTICE are retained locally; runtime does not fetch the template from the network.
+
+To review a newer upstream snapshot without changing the repository, run `./ops/sync-codex-plan.ps1 -Commit <40-char-sha>`. The script downloads that exact commit and shows a `git diff --no-index`; re-run with `-Apply` only after review. Applying also runs `test/skills.test.mjs` and still requires review of the adapted planning Skill before commit.
 
 `run_command` closes stdin and is not suitable for TUI applications, prompts, REPLs, or indefinite services. Use non-interactive forms such as `codex exec`; `codex.exe --version` is covered by the automated tests.
 

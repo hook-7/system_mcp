@@ -1,3 +1,7 @@
+import { readFileSync } from 'node:fs';
+import { mkdir, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { ToolListChangedNotificationSchema } from '@modelcontextprotocol/sdk/types.js';
@@ -5,13 +9,27 @@ import { ROOT } from './processes.mjs';
 import { failure } from './task-queue.mjs';
 
 export class ChromeProxy {
-  constructor({ configuration, retryMs = 1000, connectMs = 30_000 } = {}) {
+  constructor({ configuration, retryMs = 1000, connectMs = 30_000, cachePath } = {}) {
     this.configuration = configuration; this.retryMs = retryMs; this.connectMs = connectMs;
-    this.tools = []; this.client = null; this.transport = null;
+    this.cachePath = cachePath === null ? null : (cachePath || process.env.WINDOWS_COMPUTER_CHROME_TOOL_CACHE || path.join(process.env.LOCALAPPDATA || os.tmpdir(), 'OpenAI', 'windows-computer-control', 'chrome-tools.json'));
+    this.tools = this.loadCache(); this.client = null; this.transport = null;
     this.status = 'stopped'; this.failures = 0; this.reconnects = 0;
     this.stopped = true; this.timer = null; this.connecting = null;
   }
   get state() { return { status: this.status, tools: this.tools.length, reconnects: this.reconnects }; }
+  loadCache() {
+    if (!this.cachePath) return [];
+    try {
+      const cached = JSON.parse(readFileSync(this.cachePath, 'utf8'));
+      if (!Array.isArray(cached?.tools) || cached.tools.some(tool => !tool || typeof tool.name !== 'string')) return [];
+      return cached.tools;
+    } catch { return []; }
+  }
+  async persistCache(tools) {
+    if (!this.cachePath || !tools.length) return;
+    await mkdir(path.dirname(this.cachePath), { recursive: true });
+    await writeFile(this.cachePath, JSON.stringify({ version: 1, tools }), 'utf8');
+  }
   config() {
     if (this.configuration) return this.configuration;
     const configured = process.env.WINDOWS_COMPUTER_CHROME_DEVTOOLS_ARGS;
@@ -34,7 +52,10 @@ export class ChromeProxy {
       if (cursor && cursors.has(cursor)) throw failure('CHROME_INVALID_PAGINATION');
       if (cursor) cursors.add(cursor);
     } while (cursor);
-    if (this.client === client && !this.stopped) this.tools = definitions;
+    if (this.client === client && !this.stopped) {
+      this.tools = definitions;
+      await this.persistCache(definitions).catch(() => {});
+    }
   }
   async connect() {
     if (this.stopped) return;

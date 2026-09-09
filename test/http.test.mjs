@@ -40,6 +40,7 @@ test.before(async () => {
       WINDOWS_COMPUTER_AUDIT_DIR: auditDirectory,
       WINDOWS_COMPUTER_CHROME_DEVTOOLS_COMMAND: process.execPath,
       WINDOWS_COMPUTER_CHROME_DEVTOOLS_ARGS: JSON.stringify([path.join(ROOT, "fixtures", "fake-chrome-devtools.mjs")]),
+      WINDOWS_COMPUTER_CHROME_TOOL_CACHE: path.join(auditDirectory, 'chrome-tools.json'),
     },
   });
   serverProcess.stdout.setEncoding("utf8");
@@ -96,11 +97,12 @@ async function mcpPayload(response) {
 test("advertises native and proxied chrome-devtools tools with safety annotations", async () => {
   await withClient(async client => {
     const result = await client.listTools();
-    assert.equal(result.tools.length, 14);
+    assert.equal(result.tools.length, 25);
     const names = result.tools.map(tool => tool.name).sort();
     assert.deepEqual(names, [
-      "chrome_devtools_echo", "click_mouse", "desktop_state", "drag_mouse", "focus_window", "launch_application", "list_windows", "move_mouse",
-      "open_url", "press_keys", "run_command", "screenshot", "scroll_mouse", "type_text",
+      "apply_patch", "cancel_job", "chrome_devtools_echo", "click_mouse", "desktop_state", "drag_mouse", "focus_window", "git_diff", "git_status",
+      "launch_application", "list_files", "list_jobs", "list_windows", "move_mouse", "open_url", "press_keys", "project_context", "read_file", "read_job",
+      "run_command", "screenshot", "scroll_mouse", "search_text", "start_job", "type_text",
     ]);
     assert.equal(result.tools.find(tool => tool.name === "screenshot").annotations.readOnlyHint, true);
     assert.equal(result.tools.find(tool => tool.name === "run_command").annotations.destructiveHint, true);
@@ -112,7 +114,7 @@ test("accepts independent stateless requests without an MCP session id", async (
   assert.equal(listResponse.status, 200);
   assert.equal(listResponse.headers.get("mcp-session-id"), null);
   const listPayload = await mcpPayload(listResponse);
-  assert.equal(listPayload.result.tools.length, 14);
+  assert.equal(listPayload.result.tools.length, 25);
 
   const discoveryResponse = await rawMcp({ jsonrpc: "2.0", id: "openai-mcp-discover", method: "server/discover", params: {} });
   assert.equal(discoveryResponse.status, 200);
@@ -120,7 +122,7 @@ test("accepts independent stateless requests without an MCP session id", async (
   assert.equal(discoveryPayload.error.code, -32601);
 });
 
-test("advertises and serves the browser CDP-first skill", async () => {
+test("advertises and serves multiple MCP skills", async () => {
   const initializeResponse = await rawMcp({
     jsonrpc: "2.0", id: "init", method: "initialize",
     params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "skill-test", version: "1.0.0" } },
@@ -130,9 +132,10 @@ test("advertises and serves the browser CDP-first skill", async () => {
   assert.match(initializePayload.result.instructions, /start with chrome_devtools_\*/);
 
   const listPayload = await mcpPayload(await rawMcp({ jsonrpc: "2.0", id: 20, method: "skills/list", params: {} }));
-  assert.equal(listPayload.result.skills.length, 1);
-  const skill = listPayload.result.skills[0];
-  assert.equal(skill.frontmatter.name, "browser-cdp-first");
+  assert.equal(listPayload.result.skills.length, 3);
+  assert.deepEqual(listPayload.result.skills.map(skill => skill.frontmatter.name).sort(), ["browser-cdp-first", "planning", "software-engineering"]);
+  const skill = listPayload.result.skills.find(skill => skill.frontmatter.name === "browser-cdp-first");
+  assert.ok(skill);
   assert.match(skill.frontmatter.description, /autonomous Windows visual-input fallback/);
   assert.match(skill.resources[0].digest, /^sha256:[0-9a-f]{64}$/);
 
@@ -321,4 +324,40 @@ test("refuses non-loopback listener configuration", async () => {
   const exitCode = await new Promise(resolve => child.once("exit", resolve));
   assert.notEqual(exitCode, 0);
   assert.match(errorOutput, /non-loopback listeners are forbidden/);
+});
+
+test('coding file tools work through stateless MCP calls with conflict-safe versions', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'mcp-http-files-'));
+  try {
+    await writeFile(path.join(root, 'hello.txt'), 'one\r\ntwo\r\n', 'utf8');
+    const readPayload = await mcpPayload(await rawMcp({ jsonrpc: '2.0', id: 401, method: 'tools/call', params: { name: 'read_file', arguments: { root, path: 'hello.txt', start_line: 1, max_lines: 10 } } }));
+    assert.equal(readPayload.result.isError, false);
+    const before = JSON.parse(readPayload.result.content[0].text); assert.equal(before.newline, 'crlf');
+    const patchPayload = await mcpPayload(await rawMcp({ jsonrpc: '2.0', id: 402, method: 'tools/call', params: { name: 'apply_patch', arguments: { root, operations: [{ path: 'hello.txt', action: 'update', expected_sha256: before.version.sha256, edits: [{ old_text: 'two', new_text: 'changed' }] }] } } }));
+    assert.equal(patchPayload.result.isError, false);
+    const afterPayload = await mcpPayload(await rawMcp({ jsonrpc: '2.0', id: 403, method: 'tools/call', params: { name: 'read_file', arguments: { root, path: 'hello.txt' } } }));
+    assert.match(JSON.parse(afterPayload.result.content[0].text).text, /changed/);
+    const conflict = await mcpPayload(await rawMcp({ jsonrpc: '2.0', id: 404, method: 'tools/call', params: { name: 'apply_patch', arguments: { root, operations: [{ path: 'hello.txt', action: 'delete', expected_sha256: before.version.sha256 }] } } }));
+    assert.equal(conflict.result.isError, true); assert.match(conflict.result.content[0].text, /FILE_VERSION_CONFLICT/);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('start_job survives client/request boundaries and read_job reconnects by id', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'mcp-http-job-'));
+  try {
+    const startedPayload = await mcpPayload(await rawMcp({ jsonrpc: '2.0', id: 410, method: 'tools/call', params: { name: 'start_job', arguments: { shell: 'powershell', cwd: root, timeout_ms: 360000, command: "Write-Output 'reconnect-start'; Start-Sleep -Milliseconds 400; Write-Output 'reconnect-done'" } } }));
+    assert.equal(startedPayload.result.isError, false);
+    const id = JSON.parse(startedPayload.result.content[0].text).id; assert.match(id, /^[0-9a-f-]{36}$/i);
+    let final, events = [], cursor;
+    const deadline = Date.now() + 10000;
+    while (Date.now() < deadline) {
+      const payload = await mcpPayload(await rawMcp({ jsonrpc: '2.0', id: 411, method: 'tools/call', params: { name: 'read_job', arguments: { job_id: id, cursor, max_bytes: 65536 } } }));
+      assert.equal(payload.result.isError, false);
+      const value = JSON.parse(payload.result.content[0].text); events.push(...value.events); cursor = value.cursor; final = value.job;
+      if (['completed', 'failed', 'cancelled', 'timed_out', 'interrupted'].includes(final.status)) break;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    assert.equal(final.status, 'completed'); assert.equal(final.timeout_ms, 360000);
+    assert.match(events.map(event => event.text).join(''), /reconnect-start/); assert.match(events.map(event => event.text).join(''), /reconnect-done/);
+  } finally { await rm(root, { recursive: true, force: true }); }
 });

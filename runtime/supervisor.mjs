@@ -8,6 +8,7 @@ const logDir = process.env.WINDOWS_COMPUTER_LOG_DIR || path.join(process.env.LOC
 const logger = new RotatingLog(path.join(logDir, 'service.log'));
 const port = process.env.WINDOWS_COMPUTER_HTTP_PORT || '8765';
 const healthUrl = `http://127.0.0.1:${port}/healthz`;
+const chromeDiscoveryGraceMs = Number(process.env.WINDOWS_COMPUTER_CHROME_DISCOVERY_GRACE_MS || '15000');
 const profile = process.env.WINDOWS_COMPUTER_TUNNEL_PROFILE || 'windows-computer-control';
 const tunnelClient = process.env.TUNNEL_CLIENT_PATH || path.join(process.env.LOCALAPPDATA || '', 'OpenAI', 'tunnel-client', 'tunnel-client.exe');
 const parentPid = process.ppid;
@@ -38,12 +39,20 @@ async function pause(ms) {
 
 async function waitForHealth(child) {
   const deadline = Date.now() + 30_000;
+  let nativeReadyAt = null;
   while (!stopping.signal.aborted && Date.now() < deadline) {
     if (!child.pid || child.exitCode !== null) throw new Error('MCP_START_FAILED');
     try {
       const response = await fetch(healthUrl, { signal: AbortSignal.any([stopping.signal, AbortSignal.timeout(2000)]) });
       const health = await response.json();
-      if (response.ok && health.ok && health.server === 'windows-computer-control' && health.pid === child.pid) return;
+      if (response.ok && health.ok && health.server === 'windows-computer-control' && health.pid === child.pid) {
+        if (Number(health.chrome_devtools_tools || 0) > 0) return;
+        nativeReadyAt ??= Date.now();
+        if (Date.now() - nativeReadyAt >= chromeDiscoveryGraceMs) {
+          await log('Chrome tool discovery grace expired; tunnel starting with native tools only').catch(() => {});
+          return;
+        }
+      }
     } catch {}
     await pause(250);
   }

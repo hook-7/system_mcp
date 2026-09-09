@@ -3,7 +3,6 @@ import { createHash, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { createMcpExpressApp } from "@modelcontextprotocol/sdk/server/express.js";
@@ -12,19 +11,21 @@ import { CallToolRequestSchema, ListToolsRequestSchema, ReadResourceRequestSchem
 import * as z from "zod/v4";
 
 import { ChromeProxy } from './core/chrome-devtools-proxy.mjs';
+import { createCodingTools } from './core/coding-tools.mjs';
 import { DesktopWorker } from './core/desktop-worker.mjs';
+import { JobManager } from './core/job-manager.mjs';
 import { TaskQueue, failure } from './core/task-queue.mjs';
 import { RotatingLog } from './core/rotating-log.mjs';
+import { SkillRegistry } from './core/skill-registry.mjs';
 import { runCommand, startJobGuard } from './core/processes.mjs';
-import { PROJECT_ROOT } from './paths.mjs';
+import { PROJECT_ROOT, SKILLS_DIR } from './paths.mjs';
 
 const ROOT = PROJECT_ROOT;
 const packageMetadata = JSON.parse((await readFile(path.join(ROOT, "package.json"), "utf8")).replace(/^\uFEFF/, ""));
 const SERVER = { name: "windows-computer-control", version: packageMetadata.version };
-const BROWSER_SKILL_PATH = path.join(ROOT, "skills", "browser-cdp-first", "SKILL.md");
-const BROWSER_SKILL_URI = "skill://windows-computer-control/browser-cdp-first/SKILL.md";
 const AUDIT_DIR = process.env.WINDOWS_COMPUTER_AUDIT_DIR || path.join(process.env.LOCALAPPDATA || tmpdir(), "OpenAI", "windows-computer-control");
 const AUDIT_FILE = path.join(AUDIT_DIR, "audit.jsonl");
+const JOB_DIR = process.env.WINDOWS_COMPUTER_JOB_DIR || path.join(AUDIT_DIR, "jobs");
 const HOST = process.env.WINDOWS_COMPUTER_HTTP_HOST || "127.0.0.1";
 const PORT = Number(process.env.WINDOWS_COMPUTER_HTTP_PORT || "8765");
 const CONNECTOR_TOOL_PREFIX = "windows_computer_control.";
@@ -47,33 +48,14 @@ const commandQueue = new TaskQueue({ concurrency: 3, waitMs: 10_000 });
 const desktopWorker = new DesktopWorker();
 const chrome = new ChromeProxy();
 const auditLog = new RotatingLog(AUDIT_FILE);
+const jobManager = new JobManager({ queue: commandQueue, directory: JOB_DIR });
+const codingTools = createCodingTools(jobManager);
+const skillRegistry = await new SkillRegistry({ root: SKILLS_DIR }).load();
 const shutdownController = new AbortController();
 const startedAt = Date.now();
 await startJobGuard();
+await jobManager.init();
 chrome.start();
-
-const browserSkillText = await readFile(BROWSER_SKILL_PATH, "utf8");
-const browserSkillFrontmatter = (() => {
-  const match = browserSkillText.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n/);
-  if (!match) throw new Error(`Missing YAML front matter in ${BROWSER_SKILL_PATH}`);
-  const entries = {};
-  for (const line of match[1].split(/\r?\n/)) {
-    const separator = line.indexOf(":");
-    if (separator < 1) continue;
-    entries[line.slice(0, separator).trim()] = line.slice(separator + 1).trim();
-  }
-  if (!entries.name || !entries.description) throw new Error(`Skill front matter must include name and description: ${BROWSER_SKILL_PATH}`);
-  return entries;
-})();
-const browserSkillResource = {
-  uri: BROWSER_SKILL_URI,
-  digest: `sha256:${createHash("sha256").update(Buffer.from(browserSkillText, "utf8")).digest("hex")}`,
-};
-const browserSkillEntry = {
-  uri: BROWSER_SKILL_URI,
-  frontmatter: browserSkillFrontmatter,
-  resources: [browserSkillResource],
-};
 
 const toolDefinitions = [
   {
@@ -142,6 +124,7 @@ const toolDefinitions = [
     annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
   },
 ];
+toolDefinitions.push(...codingTools.definitions);
 
 function chromeDefinitions() {
   return chrome.tools.map(tool => ({ ...tool, name: 'chrome_devtools_' + tool.name, title: 'Chrome DevTools: ' + (tool.title || tool.name) }));
@@ -156,7 +139,9 @@ function sanitizedArgs(name, args) {
   const safe = { ...args };
   if (name === "type_text" && typeof safe.text === "string") safe.text = { length: safe.text.length, sha256: createHash("sha256").update(safe.text).digest("hex") };
   if (name === "launch_application" && Array.isArray(safe.arguments)) safe.arguments = { count: safe.arguments.length };
-  if (name === "run_command" && typeof safe.command === "string") safe.command = { length: safe.command.length, sha256: createHash("sha256").update(safe.command).digest("hex") };
+  if (["run_command", "start_job"].includes(name) && typeof safe.command === "string") safe.command = { length: safe.command.length, sha256: createHash("sha256").update(safe.command).digest("hex") };
+  if (name === "apply_patch" && Array.isArray(safe.operations)) safe.operations = safe.operations.map(operation => ({ path: operation.path, action: operation.action, expected_sha256: operation.expected_sha256 || null, has_content: typeof operation.content === "string", edits: operation.edits?.length || 0 }));
+  if (name === "search_text" && typeof safe.query === "string") safe.query = { length: safe.query.length, sha256: createHash("sha256").update(safe.query).digest("hex") };
   if (name.startsWith('chrome_devtools_')) return { proxied: "chrome-devtools", argument_keys: Object.keys(safe).sort() };
   if (name === "open_url" && typeof safe.url === "string") {
     try { const u = new URL(safe.url); safe.url = `${u.protocol}//${u.host}${u.pathname}`; } catch { safe.url = "invalid"; }
@@ -193,6 +178,14 @@ async function callTool(name, args = {}, signal, timing) {
     if (blocked.has(executable)) throw new Error(`Launching command or script interpreters is blocked: ${executable}`);
   }
 
+  if (codingTools.has(name)) {
+    await audit(name, args, null, 'started', timing);
+    const started = performance.now();
+    const result = await codingTools.call(name, args);
+    timing.execution_ms = Math.round(performance.now() - started);
+    return textContent(result);
+  }
+
   const queue = name === 'run_command' ? commandQueue : desktopQueue;
   const result = await queue.run(async () => {
     await audit(name, args, null, 'started', timing);
@@ -213,23 +206,14 @@ function createServer() {
       resources: {},
       extensions: { "io.modelcontextprotocol/skills": {} },
     },
-    instructions: "For Chrome/browser tasks, start with chrome_devtools_* because CDP is usually faster, more reliable, and less disruptive. If CDP cannot reach the required UI or becomes inefficient, autonomously fall back to native Windows screenshots, window focus, mouse, and keyboard. Do not ask the user merely to authorize a tool fallback. Keep work in the background when practical, minimize retries and user involvement, verify outcomes, respect host-required confirmations, and stay within the user's requested scope.",
+    instructions: "Use the bundled software-engineering skill for code work and the planning skill only when the user explicitly asks to plan before editing. Prefer structured project/file/Git/job tools over shell text manipulation when they fit. For Chrome/browser tasks, start with chrome_devtools_* and fall back to native Windows control when CDP cannot reach the required UI. Verify outcomes, preserve existing user changes, respect host-required confirmations, and stay within the user's requested scope.",
   });
 
-  server.setRequestHandler(SkillsListRequestSchema, async request => {
-    if (request.params?.cursor) return { skills: [] };
-    return { skills: [browserSkillEntry] };
-  });
+  server.setRequestHandler(SkillsListRequestSchema, async request => skillRegistry.list(request.params?.cursor));
 
-  server.setRequestHandler(SkillsGetRequestSchema, async request => {
-    if (request.params.uri !== BROWSER_SKILL_URI) throw new Error(`Unknown skill URI: ${request.params.uri}`);
-    return { skill: browserSkillEntry };
-  });
+  server.setRequestHandler(SkillsGetRequestSchema, async request => skillRegistry.get(request.params.uri));
 
-  server.setRequestHandler(ReadResourceRequestSchema, async request => {
-    if (request.params.uri !== BROWSER_SKILL_URI) throw new Error(`Unknown resource URI: ${request.params.uri}`);
-    return { contents: [{ uri: BROWSER_SKILL_URI, mimeType: "text/markdown", text: browserSkillText }] };
-  });
+  server.setRequestHandler(ReadResourceRequestSchema, async request => skillRegistry.read(request.params.uri));
 
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
     tools: [
@@ -311,6 +295,7 @@ function healthSnapshot() {
       last_failure_at: desktopState.last_failure_at, queue: desktopQueueState,
     },
     command: { status: shuttingDown || commandQueueState.closed ? 'stopped' : 'ready', healthy: !shuttingDown && !commandQueueState.closed, critical: true, queue: commandQueueState },
+    jobs: { status: shuttingDown ? 'stopping' : 'ready', healthy: !shuttingDown, critical: false, ...jobManager.state },
   };
   const degradedComponents = Object.entries(components).filter(([, state]) => !state.healthy).map(([name]) => name);
   return {
@@ -366,7 +351,7 @@ async function shutdown() {
   if (stopping) return; stopping = true;
   shutdownController.abort(); desktopQueue.close(); commandQueue.close();
   const forcedExit = setTimeout(() => process.exit(1), 10_000);
-  await Promise.allSettled([new Promise(resolve => httpServer.close(resolve)), desktopWorker.stop(), chrome.stop()]);
+  await Promise.allSettled([new Promise(resolve => httpServer.close(resolve)), jobManager.stop(), desktopWorker.stop(), chrome.stop()]);
   await auditLog.flush();
   clearTimeout(forcedExit); process.exit(0);
 }

@@ -1,0 +1,10 @@
+{
+    "upstream":  "https://github.com/openai/codex",
+    "commit":  "6bfc58a688a73c287da51797d99c3345caecbae8",
+    "source_path":  "codex-rs/collaboration-mode-templates/templates/plan.md",
+    "sha256":  "d6d46c2d460a9d91ada2167605a8dfc56efde6b2ab61e101444c736c6fd6960a",
+    "license":  "Apache-2.0",
+    "notice":  "NOTICE",
+    "adapted_skill":  "skills/planning/SKILL.md",
+    "synced_at":  "2026-09-09"
+}
