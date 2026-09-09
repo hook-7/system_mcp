@@ -1,0 +1,301 @@
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import { mkdtemp, rm, readFile, rename, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+
+const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const PORT = 18765;
+const URL_BASE = `http://127.0.0.1:${PORT}`;
+let serverProcess;
+let auditDirectory;
+let output = "";
+
+async function waitForHealth() {
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline) {
+    try {
+      const response = await fetch(`${URL_BASE}/healthz`);
+      if (response.ok) { const health = await response.json(); if (health.chrome?.status === 'connected') return health; }
+    } catch {}
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  throw new Error(`HTTP MCP did not become healthy. Output:\n${output}`);
+}
+
+test.before(async () => {
+  auditDirectory = await mkdtemp(path.join(tmpdir(), "windows-computer-control-test-"));
+  serverProcess = spawn(process.execPath, ["src/server.mjs"], {
+    cwd: ROOT,
+    windowsHide: true,
+    stdio: ["ignore", "pipe", "pipe"],
+    env: {
+      ...process.env,
+      WINDOWS_COMPUTER_HTTP_PORT: String(PORT),
+      WINDOWS_COMPUTER_AUDIT_DIR: auditDirectory,
+      WINDOWS_COMPUTER_CHROME_DEVTOOLS_COMMAND: process.execPath,
+      WINDOWS_COMPUTER_CHROME_DEVTOOLS_ARGS: JSON.stringify([path.join(ROOT, "fixtures", "fake-chrome-devtools.mjs")]),
+    },
+  });
+  serverProcess.stdout.setEncoding("utf8");
+  serverProcess.stderr.setEncoding("utf8");
+  serverProcess.stdout.on("data", chunk => { output += chunk; });
+  serverProcess.stderr.on("data", chunk => { output += chunk; });
+  const health = await waitForHealth();
+  assert.equal(health.ok, true);
+    assert.equal(health.sessions, 0);
+    assert.equal(health.chrome_devtools_tools, 1);
+});
+
+test.after(async () => {
+  if (serverProcess && serverProcess.exitCode === null) {
+    serverProcess.kill("SIGTERM");
+    await new Promise(resolve => serverProcess.once("exit", resolve));
+  }
+  if (auditDirectory) await rm(auditDirectory, { recursive: true, force: true });
+});
+
+async function withClient(run) {
+  const client = new Client({ name: "windows-computer-control-test", version: "1.0.0" });
+  const transport = new StreamableHTTPClientTransport(new URL(`${URL_BASE}/mcp`));
+  await client.connect(transport);
+  try { return await run(client); } finally { await client.close(); }
+}
+
+async function rawMcp(body) {
+  return fetch(`${URL_BASE}/mcp`, {
+    method: "POST",
+    headers: { accept: "application/json, text/event-stream", "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+async function mcpPayload(response) {
+  const body = await response.text();
+  const eventData = body.match(/^data: (.+)$/m)?.[1];
+  return JSON.parse(eventData || body);
+}
+
+test("advertises native and proxied chrome-devtools tools with safety annotations", async () => {
+  await withClient(async client => {
+    const result = await client.listTools();
+    assert.equal(result.tools.length, 14);
+    const names = result.tools.map(tool => tool.name).sort();
+    assert.deepEqual(names, [
+      "chrome_devtools_echo", "click_mouse", "desktop_state", "drag_mouse", "focus_window", "launch_application", "list_windows", "move_mouse",
+      "open_url", "press_keys", "run_command", "screenshot", "scroll_mouse", "type_text",
+    ]);
+    assert.equal(result.tools.find(tool => tool.name === "screenshot").annotations.readOnlyHint, true);
+    assert.equal(result.tools.find(tool => tool.name === "run_command").annotations.destructiveHint, true);
+  });
+});
+
+test("accepts independent stateless requests without an MCP session id", async () => {
+  const listResponse = await rawMcp({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} });
+  assert.equal(listResponse.status, 200);
+  assert.equal(listResponse.headers.get("mcp-session-id"), null);
+  const listPayload = await mcpPayload(listResponse);
+  assert.equal(listPayload.result.tools.length, 14);
+
+  const discoveryResponse = await rawMcp({ jsonrpc: "2.0", id: "openai-mcp-discover", method: "server/discover", params: {} });
+  assert.equal(discoveryResponse.status, 200);
+  const discoveryPayload = await mcpPayload(discoveryResponse);
+  assert.equal(discoveryPayload.error.code, -32601);
+});
+
+test("advertises and serves the browser CDP-first skill", async () => {
+  const initializeResponse = await rawMcp({
+    jsonrpc: "2.0", id: "init", method: "initialize",
+    params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "skill-test", version: "1.0.0" } },
+  });
+  const initializePayload = await mcpPayload(initializeResponse);
+  assert.deepEqual(initializePayload.result.capabilities.extensions["io.modelcontextprotocol/skills"], {});
+  assert.match(initializePayload.result.instructions, /start with chrome_devtools_\*/);
+
+  const listPayload = await mcpPayload(await rawMcp({ jsonrpc: "2.0", id: 20, method: "skills/list", params: {} }));
+  assert.equal(listPayload.result.skills.length, 1);
+  const skill = listPayload.result.skills[0];
+  assert.equal(skill.frontmatter.name, "browser-cdp-first");
+  assert.match(skill.frontmatter.description, /autonomous Windows visual-input fallback/);
+  assert.match(skill.resources[0].digest, /^sha256:[0-9a-f]{64}$/);
+
+  const getPayload = await mcpPayload(await rawMcp({
+    jsonrpc: "2.0", id: 21, method: "skills/get", params: { uri: skill.uri },
+  }));
+  assert.deepEqual(getPayload.result.skill, skill);
+
+  const readPayload = await mcpPayload(await rawMcp({
+    jsonrpc: "2.0", id: 22, method: "resources/read", params: { uri: skill.uri },
+  }));
+  assert.equal(readPayload.result.contents.length, 1);
+  assert.equal(readPayload.result.contents[0].uri, skill.uri);
+  assert.match(readPayload.result.contents[0].text, /autonomously fall back to the native Windows/);
+});
+
+test("accepts connector-qualified tool names", async () => {
+  const response = await rawMcp({
+    jsonrpc: "2.0", id: 2, method: "tools/call",
+    params: { name: "windows_computer_control.desktop_state", arguments: {} },
+  });
+  assert.equal(response.status, 200);
+  const payload = await mcpPayload(response);
+  assert.equal(payload.id, 2);
+  assert.ok(payload.result);
+  assert.doesNotMatch(payload.result.content[0].text, /Unknown tool/);
+});
+
+test("runs bounded PowerShell and CMD commands", async () => {
+  await withClient(async client => {
+    for (const shell of ["powershell", "cmd"]) {
+      const result = await client.callTool({ name: "run_command", arguments: { shell, command: "echo command-ok", timeout_ms: 10_000 } });
+      assert.equal(result.isError, false);
+      const payload = JSON.parse(result.content[0].text);
+      assert.equal(payload.exit_code, 0);
+      assert.match(payload.stdout, /command-ok/);
+    }
+  });
+});
+
+test("forwards chrome-devtools tool calls and results", async () => {
+  await withClient(async client => {
+    const result = await client.callTool({ name: "chrome_devtools_echo", arguments: { message: "hello" } });
+    assert.equal(result.isError, false);
+    assert.equal(result.content[0].text, "chrome:hello");
+  });
+});
+
+test("runs codex.exe non-interactively when installed", { skip: spawnSync('where.exe', ['codex.exe'], { windowsHide: true }).status !== 0 }, async () => {
+  await withClient(async client => {
+    const version = await client.callTool({ name: "run_command", arguments: { command: "codex.exe --version", timeout_ms: 10_000 } });
+    assert.equal(version.isError, false);
+    assert.match(JSON.parse(version.content[0].text).stdout, /codex-cli/);
+
+  });
+});
+
+test('enforces timeout/output bounds', async () => {
+  await withClient(async client => {
+    const timeout = await client.callTool({ name: "run_command", arguments: { command: "Start-Sleep -Seconds 2", timeout_ms: 200 } });
+    assert.equal(JSON.parse(timeout.content[0].text).timed_out, true);
+
+    const truncated = await client.callTool({ name: "run_command", arguments: { command: "Write-Output ('x' * 5000)", max_output_chars: 1000 } });
+    assert.equal(JSON.parse(truncated.content[0].text).stdout_truncated, true);
+  });
+});
+
+test('rejects incomplete coordinates and conflicting screenshot targets without acting', async () => {
+  await withClient(async client => {
+    for (const [name, args] of [['click_mouse', { x: 10 }], ['drag_mouse', { from_x: 1, to_x: 2, to_y: 3 }], ['screenshot', { handle: '0x123', monitor_index: 0 }]]) {
+      const result = await client.callTool({ name, arguments: args });
+      assert.equal(JSON.parse(result.content[0].text).error, 'INVALID_ARGUMENTS');
+    }
+  });
+});
+
+test('does not audit secrets from unknown tools, invalid input or browser values', async () => {
+  const secret = 'secret-marker-please-never-log';
+  await withClient(async client => {
+    await client.callTool({ name: 'unknown', arguments: { secret } });
+    await client.callTool({ name: 'move_mouse', arguments: { x: secret, y: 0 } });
+    await client.callTool({ name: 'chrome_devtools_echo', arguments: { message: secret } });
+    await client.callTool({ name: 'run_command', arguments: { command: `Write-Output '${secret}'` } });
+  });
+  const log = await readFile(path.join(auditDirectory, 'audit.jsonl'), 'utf8');
+  assert.equal(log.includes(secret), false);
+  assert.match(log, /execution_ms/);
+});
+
+test('cancels an active command on HTTP disconnect and admits the next call', async () => {
+  const abort = new AbortController();
+  const pending = fetch(`${URL_BASE}/mcp`, {
+    method: 'POST', signal: abort.signal,
+    headers: { accept: 'application/json, text/event-stream', 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 444, method: 'tools/call', params: { name: 'run_command', arguments: { command: 'Start-Sleep -Seconds 60' } } }),
+  }).then(r => r.text()).catch(() => {});
+  for (let i = 0; i < 50; i++) {
+    const health = await (await fetch(`${URL_BASE}/healthz`)).json();
+    if (health.queues.command.active) break;
+    await new Promise(r => setTimeout(r, 100));
+  }
+  abort.abort(); await pending;
+  const start = Date.now();
+  await withClient(async client => {
+    const result = await client.callTool({ name: 'run_command', arguments: { command: 'echo recovered', timeout_ms: 3000 } });
+    assert.equal(result.isError, false); assert.match(result.content[0].text, /recovered/);
+  });
+  assert.ok(Date.now() - start < 10_000);
+});
+
+test("captures desktop state and a PNG screenshot when an interactive desktop is available", async t => {
+  await withClient(async client => {
+    const state = await client.callTool({ name: "desktop_state", arguments: {} });
+    if (state.isError) return t.skip(state.content[0].text);
+    assert.ok(JSON.parse(state.content[0].text).virtual_screen);
+
+    const screenshot = await client.callTool({ name: "screenshot", arguments: {} });
+    if (screenshot.isError && JSON.parse(screenshot.content[0].text).error === 'DESKTOP_CAPTURE_UNAVAILABLE') return t.skip('Windows display capture is unavailable (RDP display may be suspended).');
+    assert.equal(screenshot.isError, false, JSON.stringify(screenshot));
+    const image = screenshot.content.find(item => item.type === "image");
+    assert.equal(image.mimeType, "image/png");
+    assert.ok(image.data.length > 1000);
+  });
+});
+
+test("rejects invalid tool input through the MCP schema", async () => {
+  await withClient(async client => {
+    const result = await client.callTool({ name: "move_mouse", arguments: { x: "not-a-number", y: 0 } });
+    assert.equal(result.isError, true);
+  });
+});
+
+test('Chrome child loss leaves HTTP/native tools operational and restores the browser', async () => {
+  await withClient(async client => {
+    const crash = await client.callTool({ name: 'chrome_devtools_echo', arguments: { message: '__crash__' } });
+    assert.equal(crash.isError, true);
+    const health = await (await fetch(`${URL_BASE}/healthz`)).json();
+    assert.equal(health.ok, true); assert.equal(health.degraded, true);
+    assert.equal(health.chrome_devtools_tools, 1);
+    const unavailable = await client.callTool({ name: 'chrome_devtools_echo', arguments: { message: 'not-replayed' } });
+    assert.equal(JSON.parse(unavailable.content[0].text).error, 'CHROME_UNAVAILABLE');
+    const command = await client.callTool({ name: 'run_command', arguments: { command: 'echo native-alive' } });
+    assert.match(command.content[0].text, /native-alive/);
+    await waitForHealth();
+    const restored = await client.callTool({ name: 'chrome_devtools_echo', arguments: { message: 'restored' } });
+    assert.equal(restored.content[0].text, 'chrome:restored');
+  });
+});
+
+test('audit failure prevents actions, changes health and recovers after repair', async () => {
+  const backup = auditDirectory + '-backup';
+  await rename(auditDirectory, backup);
+  try {
+    await writeFile(auditDirectory, 'block-directory');
+    await withClient(async client => {
+      const result = await client.callTool({ name: 'run_command', arguments: { command: 'echo should-not-execute' } });
+      assert.equal(JSON.parse(result.content[0].text).error, 'AUDIT_UNAVAILABLE');
+    });
+    assert.equal((await (await fetch(`${URL_BASE}/healthz`)).json()).audit_healthy, false);
+  } finally { await rm(auditDirectory, { force: true }); await rename(backup, auditDirectory); }
+  await withClient(client => client.callTool({ name: 'chrome_devtools_echo', arguments: { message: 'audit-recovered' } }));
+  assert.equal((await (await fetch(`${URL_BASE}/healthz`)).json()).audit_healthy, true);
+});
+
+test("refuses non-loopback listener configuration", async () => {
+  const child = spawn(process.execPath, ["src/server.mjs"], {
+    cwd: ROOT,
+    windowsHide: true,
+    stdio: ["ignore", "pipe", "pipe"],
+    env: { ...process.env, WINDOWS_COMPUTER_HTTP_HOST: "0.0.0.0", WINDOWS_COMPUTER_HTTP_PORT: "18766" },
+  });
+  let errorOutput = "";
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", chunk => { errorOutput += chunk; });
+  const exitCode = await new Promise(resolve => child.once("exit", resolve));
+  assert.notEqual(exitCode, 0);
+  assert.match(errorOutput, /non-loopback listeners are forbidden/);
+});

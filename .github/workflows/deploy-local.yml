@@ -1,0 +1,45 @@
+﻿name: Deploy local Windows
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: system-mcp-local-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: [self-hosted, Windows, X64, system-mcp]
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Environment
+        shell: powershell
+        run: |
+          node --version
+          npm --version
+
+      - name: Install dependencies
+        shell: powershell
+        run: npm ci --no-audit --no-fund
+
+      - name: Test
+        shell: powershell
+        run: npm test
+
+      - name: Deploy to local service
+        shell: powershell
+        run: |
+          & .\ops\deploy-local.ps1 `
+            -Source '${{ github.workspace }}' `
+            -CommitSha '${{ github.sha }}'

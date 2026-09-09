@@ -1,0 +1,151 @@
+# Windows Computer Control — HTTP MCP
+
+A loopback-only Streamable HTTP MCP server that lets an OpenAI Secure MCP Tunnel control the logged-in Windows desktop, proxy the official Chrome DevTools MCP, and run bounded, non-interactive PowerShell or CMD commands.
+
+The server is HTTP-only. It does not contain a Codex stdio configuration or a local Codex plugin.
+
+## Security boundary
+
+- MCP listens only on `127.0.0.1:8765`; startup fails if a non-loopback host is configured.
+- No router, Windows Firewall, LAN, or public inbound port is required.
+- `tunnel-client` makes the outbound connection to OpenAI over HTTPS.
+- Desktop actions require an unlocked interactive Windows session. `run_command` remains available when the desktop is unavailable.
+- Desktop calls remain serialized. Command calls use bounded concurrency with 3 independent execution slots; up to 32 additional commands may wait and queued command calls expire after 10 seconds. Execution deadlines start after dequeueing. Cancellation removes queued work; interrupted actions are never replayed automatically.
+- Browser tools are discovered from and forwarded to the official `chrome-devtools-mcp` child process.
+- The MCP Skills extension exposes `browser-cdp-first`, which tells ChatGPT and Codex to prefer efficient `chrome_devtools_*` browser actions, then autonomously fall back to Windows visual, mouse, keyboard, and window tools when CDP cannot reach the required UI or is less efficient.
+- Audit events are written to `%LOCALAPPDATA%\OpenAI\windows-computer-control\audit.jsonl`.
+- Command bodies and typed text are stored only as length and SHA-256. Invalid arguments and unknown-tool arguments are not logged. Raw child stderr and exception messages are not persisted.
+- Proxied browser arguments are audited only as argument-key names; values are not copied into the audit log.
+- The MCP server adds no approval gate. ChatGPT may still enforce product-level confirmations.
+
+## Requirements
+
+- Windows 10/11 with an interactive user session
+- Node.js 22 or newer
+- OpenAI Platform access to Tunnels Read + Use, plus Manage when creating the tunnel
+- ChatGPT developer-mode access
+- `tunnel-client` installed at `%LOCALAPPDATA%\OpenAI\tunnel-client\tunnel-client.exe`
+
+## Install and test
+
+```powershell
+npm install
+npm test
+npm start
+```
+
+Endpoints:
+
+- MCP: `http://127.0.0.1:8765/mcp`
+- Health: `http://127.0.0.1:8765/healthz`
+
+The port can be changed through `WINDOWS_COMPUTER_HTTP_PORT`. The host is intentionally fixed to `127.0.0.1`.
+
+## Configure OpenAI Secure MCP Tunnel
+
+Create a tunnel in [OpenAI Platform tunnel settings](https://platform.openai.com/settings/organization/tunnels) and create a separate runtime API key with Tunnels Read + Use.
+
+Save the runtime key as a current-user environment variable without placing it on the command line:
+
+```powershell
+.\scripts\set-runtime-api-key.ps1
+```
+
+Initialize the HTTP profile and run the official diagnostics:
+
+```powershell
+.\scripts\setup-tunnel.ps1 -TunnelId tunnel_0123456789abcdef0123456789abcdef
+```
+
+The profile is named `windows-computer-control`, targets `http://127.0.0.1:8765/mcp`, and exposes the tunnel-client operator UI on loopback port `8766`.
+
+## Install login autostart
+
+Run this only after the tunnel profile and runtime key pass `doctor`:
+
+```powershell
+.\scripts\install-autostart.ps1
+```
+
+The scheduled task runs only for the logged-in user through Windows Script Host, so login does not create or depend on a terminal window. It starts the HTTP MCP, verifies its PID through `/healthz`, then starts `tunnel-client`; either process exiting causes the pair to restart. Windows Job Objects own service and command descendants so exits do not leave orphan helpers. Desktop actions share a hidden persistent PowerShell worker; each command has an independent bounded runner.
+
+Service logs are stored at `%LOCALAPPDATA%\OpenAI\windows-computer-control\service.log`. Both service and audit logs rotate at 10 MiB and retain five historical files. Audit events include queue and execution durations. New actions fail with `AUDIT_UNAVAILABLE` if their start cannot be recorded.
+
+Remove the login task with:
+
+```powershell
+.\scripts\uninstall-autostart.ps1
+```
+
+## Connect ChatGPT
+
+In ChatGPT, enable developer mode, open Plugins, create an app, choose **Tunnel** as the connection type, and select the tunnel associated with the target ChatGPT workspace.
+
+Secure MCP Tunnel is for private/developer-mode access. It is not a public plugin publishing endpoint.
+
+## Connect Chrome without taking foreground focus
+
+After HTTP startup, this server connects the following child MCP in the background and exposes its tools through the same endpoint:
+
+```json
+{
+  "command": "npx",
+  "args": [
+    "-y",
+    "chrome-devtools-mcp@latest",
+    "--autoConnect"
+  ]
+}
+```
+
+`-y` prevents `npx` from displaying an interactive installation prompt when the service starts. Omitting `--channel` makes the official child MCP target the currently installed stable Chrome channel.
+
+Chrome MCP intentionally stays on `latest`. Connection failure leaves native tools operational. Connection attempts time out after 30 seconds and retry after 1, 2, 4, 8, 16, then at most 30 seconds. Tool discovery follows pagination and refreshes after reconnects and upstream list-change notifications. During an outage, known Chrome definitions remain advertised and calls return `CHROME_UNAVAILABLE`; previously sent actions are not replayed.
+
+`/healthz` reports `chrome.status`, `desktop_worker`, queue depths, audit health and uptime. `degraded: true` describes partial availability; Chrome failure alone does not restart the HTTP service. `ok` describes native service/audit availability, not a verified browser connection or tunnel round trip.
+
+After deploying or changing `skills/browser-cdp-first/SKILL.md`, run **Scan Tools** in the ChatGPT plugin editor. Imported MCP skills are version snapshots, so changing the server file alone does not update an existing plugin draft.
+
+For Chrome 144 or newer, the preferred way to control the currently running Chrome profile is:
+
+1. Open `chrome://inspect/#remote-debugging` in Chrome.
+2. Enable **Remote Debugging** for that browser instance.
+3. Approve Chrome's connection prompt when a proxied browser tool first connects.
+
+The configured channel is the installed stable Chrome. Override the child process only for diagnostics or tests with `WINDOWS_COMPUTER_CHROME_DEVTOOLS_COMMAND` and a JSON string array in `WINDOWS_COMPUTER_CHROME_DEVTOOLS_ARGS`.
+
+With the HTTP MCP running, verify tool exposure and a read-only `list_pages` call without printing tab metadata:
+
+```powershell
+npm run check:chrome
+```
+
+Remote debugging grants broad access to the selected Chrome profile, including signed-in pages. Disable it when it is no longer needed.
+
+## Tools
+
+The server exposes 13 native tools plus every tool dynamically advertised by `chrome-devtools-mcp`:
+
+- Read: `desktop_state`, `screenshot`, `list_windows`
+- Desktop input: `focus_window`, `move_mouse`, `click_mouse`, `drag_mouse`, `scroll_mouse`, `type_text`, `press_keys`
+- Launching: `launch_application`, `open_url`
+- Command line: `run_command`
+- Browser: every upstream tool is exposed as `chrome_devtools_<upstream name>` to avoid collisions; descriptions, JSON Schemas, annotations, results, and errors are otherwise forwarded unchanged
+
+`run_command` closes stdin and is not suitable for TUI applications, prompts, REPLs, or indefinite services. Use non-interactive forms such as `codex exec`; `codex.exe --version` is covered by the automated tests.
+
+Command stdout and stderr are drained incrementally and independently retain at most `max_output_chars`, with truncation flags. Output beyond that limit is discarded without accumulating the full output in memory. An HTTP disconnect before response completion cancels the request. Command cancellation terminates its owned process tree; partial external effects cannot be undone.
+
+### Screenshots and RDP
+
+`screenshot` keeps full-desktop PNG as its default. Optional capture targets are mutually exclusive: `handle`, zero-based `monitor_index` (matching `desktop_state.monitors`), or `region: {x, y, width, height}`. Regions are intersected with desktop bounds; empty intersections fail. Optional `max_width` and `max_height` preserve aspect ratio and never enlarge the image.
+
+The text result contains the physical-pixel `region`, output `width`/`height`, and `scale_x`/`scale_y`. Convert image coordinates back to desktop coordinates with `desktop_x = region.x + image_x / scale_x` and the corresponding Y expression. Negative monitor origins are supported.
+
+An unlocked desktop can have no foreground window; `desktop_state` remains available in that case. Typing and shortcuts require a focused window. A suspended RDP display can prevent capture even while the session is connected; the tool returns `DESKTOP_CAPTURE_UNAVAILABLE` instead of treating this as a plugin startup failure. Keep the RDP window visible for live input/capture validation.
+
+### Validation
+
+`npm test` covers HTTP cancellation, bounded queues/output, process descendants, worker reuse, Chrome recovery/pagination/list changes, audit recovery and log rotation. Tests needing unavailable display capture or a missing Codex executable explicitly skip those checks.
+
+For a dedicated interactive validation run, execute `node ops/validation/validate-live.mjs` in the logged-in desktop. It starts an isolated service on port 18767 and briefly opens a dedicated test window, then restores prior focus/cursor and cleans up. Results are written under ignored `.validation/`. Set `VALIDATION_EXISTING=1` and `VALIDATION_PORT=8765` to validate a deployed instance. A report distinguishes `core_ok`, desktop input, browser read-only access and overall `ok`; it does not claim an end-to-end ChatGPT tunnel call.
