@@ -1,10 +1,60 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { JobManager } from '../src/core/job-manager.mjs';
 import { TaskQueue } from '../src/core/task-queue.mjs';
+
+test('small job log pages preserve complete large JSON events and Unicode across cursors', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'mcp-job-pages-'));
+  const queue = new TaskQueue({ concurrency: 3 });
+  const manager = new JobManager({ queue, directory: root }); await manager.init();
+  try {
+    const id = '12345678-1234-4234-8234-123456789abc';
+    const record = { id, status: 'completed', log_bytes: 0, max_log_bytes: 1024 * 1024, command_length: 0, command_sha256: '' };
+    manager.records.set(id, record);
+    const expected = '中文🙂\\\"\n'.repeat(3000);
+    await manager.appendLog(record, 'stdout', expected);
+    let cursor, text = '', pages = 0, result;
+    do {
+      result = await manager.read({ job_id: id, cursor, max_bytes: 1024 });
+      assert.notEqual(result.cursor, cursor);
+      cursor = result.cursor; text += result.events.map(event => event.text).join('');
+      assert.ok(++pages < 100);
+    } while (result.has_more);
+    assert.equal(text, expected);
+    assert.ok(pages > 1);
+  } finally { await manager.stop(); queue.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test('unwritable job log is reported instead of claiming successful verified output', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'mcp-job-log-failure-'));
+  const queue = new TaskQueue({ concurrency: 1, waitMs: 10000 });
+  const manager = new JobManager({ queue, directory: root }); await manager.init();
+  let release;
+  const blocker = queue.run(() => new Promise(resolve => { release = resolve; }));
+  try {
+    const job = await manager.start({ shell: 'cmd', cwd: root, timeout_ms: 10000, command: 'echo output', artifacts: [] });
+    await mkdir(manager.logPath(job.id));
+    release(); await blocker;
+    const done = await waitJob(manager, job.id);
+    assert.equal(done.status, 'failed'); assert.equal(done.error, 'JOB_LOG_UNAVAILABLE');
+    assert.equal(done.exit_code, 0);
+  } finally { release(); await manager.stop(); queue.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test('job execution deadline terminates a running command and persists timed_out', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'mcp-job-timeout-'));
+  const queue = new TaskQueue({ concurrency: 1 });
+  const manager = new JobManager({ queue, directory: root }); await manager.init();
+  try {
+    const job = await manager.start({ shell: 'powershell', cwd: root, timeout_ms: 2000, command: "Write-Output 'started'; Start-Sleep -Seconds 60", artifacts: [] });
+    const done = await waitJob(manager, job.id);
+    assert.equal(done.status, 'timed_out'); assert.equal(done.timed_out, true); assert.equal(done.exit_code, null);
+    assert.equal(JSON.parse(await readFile(manager.recordPath(job.id), 'utf8')).status, 'timed_out');
+  } finally { await manager.stop(); queue.close(); await rm(root, { recursive: true, force: true }); }
+});
 
 async function waitJob(manager, id, statuses = ['completed', 'failed', 'cancelled', 'timed_out', 'interrupted'], timeout = 15000) {
   const deadline = Date.now() + timeout;
@@ -46,7 +96,16 @@ test('cancel_job terminates the owned descendant process tree', async () => {
     const job = await manager.start({ shell: 'powershell', cwd: root, timeout_ms: 600000, max_log_bytes: 1024 * 1024,
       command: `$p=Start-Process powershell.exe -WindowStyle Hidden -ArgumentList '-NoProfile','-EncodedCommand','${encoded}' -PassThru; Write-Output $p.Id; Start-Sleep -Seconds 60`, artifacts: [] });
     const deadline = Date.now() + 5000;
-    while (manager.get(job.id).status !== 'running' && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 30));
+    // Wait until PowerShell actually launches and reports its descendant;
+    // status=running is set before spawn and would make this test vacuous.
+    let descendantStarted = false;
+    while (Date.now() < deadline) {
+      const output = await manager.read({ job_id: job.id });
+      descendantStarted = output.events.some(event => /\d+/.test(event.text));
+      if (descendantStarted) break;
+      await new Promise(resolve => setTimeout(resolve, 30));
+    }
+    assert.ok(descendantStarted, 'child process must exist before cancellation');
     const cancelled = await manager.cancel({ job_id: job.id }); assert.equal(cancelled.status, 'cancelled');
     await new Promise(resolve => setTimeout(resolve, 3500));
     await assert.rejects(readFile(marker), { code: 'ENOENT' });
@@ -70,7 +129,7 @@ test('service restart marks persisted unfinished jobs interrupted without replay
     const id = '12345678-1234-4234-8234-123456789abc';
     await writeFile(path.join(records, `${id}.json`), JSON.stringify({ id, status: 'running', created_at: new Date().toISOString(), command_length: 4, command_sha256: '0'.repeat(64), log_bytes: 0, artifacts: [] }), 'utf8');
     const manager = new JobManager({ queue: new TaskQueue({ concurrency: 3 }), directory: records }); await manager.init();
-    assert.equal(manager.get(id).status, 'interrupted'); assert.equal(manager.get(id).error, 'SERVICE_RESTARTED');
+    assert.equal(manager.get(id).status, 'interrupted'); assert.equal(manager.get(id).interrupted, true); assert.equal(manager.get(id).error, 'SERVICE_RESTARTED');
     await manager.stop();
   } finally { await rm(root, { recursive: true, force: true }); }
 });

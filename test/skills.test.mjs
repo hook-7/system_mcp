@@ -32,7 +32,7 @@ test('pinned Codex plan snapshot, license and notice match recorded source metad
   const thirdParty = path.join(PROJECT_ROOT, 'third_party', 'codex-plan');
   const source = JSON.parse(await readFile(path.join(thirdParty, 'SOURCE.json'), 'utf8'));
   const plan = await readFile(path.join(thirdParty, 'plan.md'));
-  assert.equal(source.commit, '6bfc58a688a73c287da51797d99c3345caecbae8');
+  assert.match(source.commit, /^[0-9a-f]{40}$/);
   assert.equal(source.source_path, 'codex-rs/collaboration-mode-templates/templates/plan.md');
   const normalizedPlan = Buffer.from(plan.toString('utf8').replace(/\r\n/g, '\n'), 'utf8');
   assert.equal(source.digest_normalization, 'lf');

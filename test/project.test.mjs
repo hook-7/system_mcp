@@ -14,6 +14,22 @@ function git(root, ...args) {
   return result.stdout;
 }
 
+test('structured Git status preserves spaced Unicode paths and rename sources', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'mcp-git-paths-'));
+  try {
+    git(root, 'init'); git(root, 'config', 'user.email', 'test@example.com'); git(root, 'config', 'user.name', 'Test');
+    const unborn = await gitStatus({ cwd: root });
+    assert.ok(unborn.branch); assert.equal(unborn.head, null);
+    await writeFile(path.join(root, '原始 文件.txt'), 'unchanged contents\n');
+    git(root, 'add', '.'); git(root, 'commit', '-m', 'base');
+    git(root, 'mv', '原始 文件.txt', '重命名 文件.txt');
+    await writeFile(path.join(root, '用户 文件.txt'), 'user data');
+    const status = await gitStatus({ cwd: root });
+    assert.ok(status.changes.some(change => change.path === '用户 文件.txt'));
+    assert.ok(status.changes.some(change => change.path === '重命名 文件.txt' && change.original_path === '原始 文件.txt'));
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
 test('project coding loop preserves pre-existing user changes while editing, testing and inspecting diff', async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'mcp-project-'));
   try {

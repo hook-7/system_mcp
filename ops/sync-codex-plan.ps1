@@ -49,6 +49,10 @@ try {
     synced_at=(Get-Date).ToString('yyyy-MM-dd')
   } | ConvertTo-Json
   [IO.File]::WriteAllText((Join-Path $Target 'SOURCE.json'),$Metadata,[Text.UTF8Encoding]::new($false))
+  $Attribution=Join-Path $Root 'skills\planning\UPSTREAM.md'
+  $AttributionText=[IO.File]::ReadAllText($Attribution)
+  $AttributionText=[regex]::Replace($AttributionText,'(?<=at commit `)[0-9a-fA-F]{40}(?=`)', $Commit.ToLowerInvariant())
+  [IO.File]::WriteAllText($Attribution,$AttributionText,[Text.UTF8Encoding]::new($false))
   Push-Location $Root
   try {
     & node --test test/skills.test.mjs
@@ -56,5 +60,8 @@ try {
   } finally { Pop-Location }
   Write-Host 'Snapshot updated. Review the adapted planning Skill before committing if upstream behavior changed.'
 } finally {
+  $ResolvedTemp=[IO.Path]::GetFullPath($Temp)
+  $ExpectedTempRoot=[IO.Path]::GetFullPath($env:TEMP).TrimEnd('\')+'\'
+  if(-not $ResolvedTemp.StartsWith($ExpectedTempRoot,[StringComparison]::OrdinalIgnoreCase) -or -not ([IO.Path]::GetFileName($ResolvedTemp)).StartsWith('system-mcp-codex-plan-sync-')){throw 'Refusing cleanup outside the sync temporary directory'}
   Remove-Item -Recurse -Force $Temp -ErrorAction SilentlyContinue
 }

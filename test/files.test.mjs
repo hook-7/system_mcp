@@ -5,6 +5,23 @@ import os from 'node:os';
 import path from 'node:path';
 import { applyTextPatch, listFiles, readTextFile, searchText } from '../src/core/file-tools.mjs';
 
+test('concurrent patches cannot overwrite an accepted version, and valid replacement characters round-trip', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'mcp-file-concurrency-'));
+  try {
+    await writeFile(path.join(root, '..notes.txt'), '\uFFFD baseline\n');
+    const before = await readTextFile({ root, path: '..notes.txt' });
+    const patch = content => applyTextPatch({ root, operations: [{ path: '..notes.txt', action: 'update', expected_sha256: before.version.sha256, content }] });
+    const results = await Promise.allSettled([patch('\uFFFD first\n'), patch('second\n')]);
+    assert.equal(results.filter(result => result.status === 'fulfilled').length, 1);
+    assert.equal(results.find(result => result.status === 'rejected').reason.code, 'FILE_VERSION_CONFLICT');
+    assert.equal(await readFile(path.join(root, '..notes.txt'), 'utf8'), '\uFFFD first\n');
+    await assert.rejects(applyTextPatch({ root, operations: [
+      { path: 'new.txt', action: 'create', content: 'one' }, { path: 'new.txt', action: 'create', content: 'two' }
+    ] }), { code: 'DUPLICATE_PATCH_PATH' });
+    await assert.rejects(readFile(path.join(root, 'new.txt')), { code: 'ENOENT' });
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
 test('file tools handle Chinese paths, BOM/CRLF, pagination, binary files and version conflicts', async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'mcp-files-'));
   try {

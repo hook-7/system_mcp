@@ -3,7 +3,8 @@ import { mkdir, open, readFile, readdir, stat, writeFile } from 'node:fs/promise
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { failure } from './task-queue.mjs';
-import { powershell, psArgs, terminateProcessTree } from './processes.mjs';
+import { terminateProcessTree } from './processes.mjs';
+import { RUNTIME_DIR } from '../paths.mjs';
 
 const DEFAULT_MAX_LOG_BYTES = 20 * 1024 * 1024;
 
@@ -36,7 +37,7 @@ export class JobManager {
         const record = JSON.parse(await readFile(path.join(this.directory, name), 'utf8'));
         if (!record?.id) continue;
         if (['queued', 'running', 'cancelling'].includes(record.status)) {
-          record.status = 'interrupted'; record.error = 'SERVICE_RESTARTED'; record.completed_at = now();
+          record.status = 'interrupted'; record.interrupted = true; record.error = 'SERVICE_RESTARTED'; record.completed_at = now();
           await this.persist(record);
         }
         this.records.set(record.id, record);
@@ -89,16 +90,9 @@ export class JobManager {
         else { record.status = controller.signal.aborted ? 'cancelled' : 'failed'; record.cancelled = controller.signal.aborted; record.error = controller.signal.aborted ? 'CANCELLED' : (error.code || 'JOB_FAILED'); }
         record.completed_at = now();
         await this.persist(record).catch(() => {});
-      }).finally(() => { this.controllers.delete(id); this.running.delete(id); this.logWrites.delete(id); });
+      }).finally(async () => { this.controllers.delete(id); this.running.delete(id); this.logWrites.delete(id); await this.prune(); });
     this.running.set(id, promise);
     return this.publicRecord(record);
-  }
-  shellCommand(args) {
-    const preamble = '$OutputEncoding=[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);';
-    if ((args.shell || 'powershell') === 'cmd') {
-      return { executable: path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'cmd.exe'), argv: ['/d', '/s', '/c', `"chcp 65001>nul & ${args.command}"`], verbatim: true };
-    }
-    return { executable: powershell, argv: [...psArgs, '-EncodedCommand', Buffer.from(preamble + args.command, 'utf16le').toString('base64')], verbatim: false };
   }
   async appendLogInternal(record, stream, text) {
     if (!text || record.log_truncated) return;
@@ -113,7 +107,9 @@ export class JobManager {
   }
   appendLog(record, stream, text) {
     const previous = this.logWrites.get(record.id) || Promise.resolve();
-    const next = previous.then(() => this.appendLogInternal(record, stream, text)).catch(() => {});
+    const next = previous.then(() => {
+      if (!record.log_error) return this.appendLogInternal(record, stream, text);
+    }).catch(() => { record.log_error = 'JOB_LOG_UNAVAILABLE'; });
     this.logWrites.set(record.id, next);
     return next;
   }
@@ -130,8 +126,11 @@ export class JobManager {
     if (signal.aborted) throw failure('CANCELLED');
     record.status = 'running'; record.started_at = now(); await this.persist(record);
     if (signal.aborted) throw failure('CANCELLED');
-    const { executable, argv, verbatim } = this.shellCommand(args);
-    const child = spawn(executable, argv, { cwd: record.cwd, windowsHide: true, windowsVerbatimArguments: verbatim, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(process.execPath, [path.join(RUNTIME_DIR, 'job-runner.mjs')], {
+      cwd: record.cwd, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe']
+    });
+    child.stdin.on('error', () => {});
+    child.stdin.end(JSON.stringify({ shell: record.shell, cwd: record.cwd, command: args.command }));
     let stopping = null, timedOut = false, cancelled = false;
     const stop = () => stopping ||= terminateProcessTree(child);
     const abort = () => { cancelled = true; void stop(); };
@@ -139,8 +138,14 @@ export class JobManager {
     if (signal.aborted) abort();
     const timer = setTimeout(() => { timedOut = true; void stop(); }, args.timeout_ms);
     child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8');
-    child.stdout.on('data', chunk => { void this.appendLog(record, 'stdout', chunk); });
-    child.stderr.on('data', chunk => { void this.appendLog(record, 'stderr', chunk); });
+    // Backpressure keeps pending disk writes bounded even for a noisy child.
+    const drain = (stream, name) => {
+      stream.on('data', chunk => {
+        stream.pause();
+        void this.appendLog(record, name, chunk).finally(() => stream.resume());
+      });
+    };
+    drain(child.stdout, 'stdout'); drain(child.stderr, 'stderr');
     const outcome = await new Promise(resolve => {
       child.once('error', () => resolve({ error: 'JOB_START_FAILED', code: null }));
       child.once('close', code => resolve({ code, error: null }));
@@ -152,6 +157,7 @@ export class JobManager {
     if (cancelled && this.stopping) { record.status = 'interrupted'; record.interrupted = true; record.error = 'SERVICE_SHUTDOWN'; }
     else if (cancelled) { record.status = 'cancelled'; record.error = 'CANCELLED'; }
     else if (timedOut) { record.status = 'timed_out'; record.error = 'JOB_TIMEOUT'; }
+    else if (record.log_error) { record.status = 'failed'; record.error = record.log_error; }
     else if (outcome.error) { record.status = 'failed'; record.error = outcome.error; }
     else if (outcome.code === 0) record.status = 'completed';
     else { record.status = 'failed'; record.error = 'JOB_EXIT_NONZERO'; }
@@ -171,13 +177,15 @@ export class JobManager {
       if (cursor < info.size) {
         const handle = await open(file, 'r');
         try {
-          const buffer = Buffer.alloc(Math.min(maxBytes, info.size - cursor));
+          // One JSON event can exceed the requested page size (escaped text).
+          // Read ahead by at most one bounded event so every cursor is a record
+          // boundary, never the middle of JSON or a UTF-8 character.
+          const buffer = Buffer.alloc(Math.min(maxBytes + 64 * 1024, info.size - cursor));
           const { bytesRead } = await handle.read(buffer, 0, buffer.length, cursor);
-          let safe = buffer.subarray(0, bytesRead);
-          if (cursor + bytesRead < info.size) {
-            const lastNewline = safe.lastIndexOf(0x0a);
-            if (lastNewline >= 0) safe = safe.subarray(0, lastNewline + 1);
-          }
+          const available = buffer.subarray(0, bytesRead);
+          let boundary = available.subarray(0, maxBytes).lastIndexOf(0x0a);
+          if (boundary < 0) boundary = available.indexOf(0x0a);
+          const safe = available.subarray(0, boundary + 1);
           next = cursor + safe.length;
           events = safe.toString('utf8').split('\n').filter(Boolean).map(line => JSON.parse(line));
         } finally { await handle.close(); }

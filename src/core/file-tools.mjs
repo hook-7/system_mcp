@@ -13,7 +13,7 @@ function resolveInside(root, relative = '.') {
   const base = resolveRoot(root);
   const target = path.resolve(base, relative);
   const rel = path.relative(base, target);
-  if (rel.startsWith('..') || path.isAbsolute(rel)) throw failure('PATH_OUTSIDE_ROOT');
+  if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) throw failure('PATH_OUTSIDE_ROOT');
   return { base, target, relative: slash(rel || '.') };
 }
 function matches(value, patterns = []) {
@@ -85,8 +85,9 @@ function textMetadata(buffer) {
   const bom = buffer.length >= 3 && buffer[0] === 0xef && buffer[1] === 0xbb && buffer[2] === 0xbf;
   const body = bom ? buffer.subarray(3) : buffer;
   if (body.includes(0)) throw failure('FILE_BINARY');
-  const text = body.toString('utf8');
-  if (text.includes('\uFFFD')) throw failure('FILE_NOT_UTF8');
+  let text;
+  try { text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(body); }
+  catch { throw failure('FILE_NOT_UTF8'); }
   const crlf = (text.match(/\r\n/g) || []).length;
   const lf = (text.match(/(?<!\r)\n/g) || []).length;
   return { text, bom, newline: crlf && !lf ? 'crlf' : lf && !crlf ? 'lf' : crlf || lf ? 'mixed' : 'none' };
@@ -177,12 +178,24 @@ export async function readTextFile(args) {
     start_line: start, end_line: end, text: values.join(metadata.newline === 'crlf' ? '\r\n' : '\n'), truncated: end < metadata.line_count, version };
 }
 
-export async function applyTextPatch(args) {
+// Serialize MCP patch transactions so two clients cannot both validate the same
+// old version and silently overwrite each other's changes.
+let patchTail = Promise.resolve();
+export function applyTextPatch(args) {
+  const result = patchTail.then(() => applyTextPatchSerial(args));
+  patchTail = result.catch(() => {});
+  return result;
+}
+async function applyTextPatchSerial(args) {
   const root = resolveRoot(args.root);
   if (!Array.isArray(args.operations) || !args.operations.length) throw failure('INVALID_ARGUMENTS');
   const prepared = [];
+  const targets = new Set();
   for (const operation of args.operations) {
     const { target, relative } = resolveInside(root, operation.path);
+    const key = process.platform === 'win32' ? target.toLowerCase() : target;
+    if (targets.has(key)) throw failure('DUPLICATE_PATCH_PATH');
+    targets.add(key);
     const action = operation.action;
     let exists = true, original = null, originalInfo = null, originalMeta = null, beforeSha = null;
     try { originalInfo = await stat(target); original = await readFile(target); }
@@ -205,7 +218,7 @@ export async function applyTextPatch(args) {
       let text = originalMeta.text;
       if (Array.isArray(operation.edits) && operation.edits.length) {
         for (const edit of operation.edits) {
-          if (typeof edit.old_text !== 'string' || typeof edit.new_text !== 'string') throw failure('INVALID_ARGUMENTS');
+          if (typeof edit.old_text !== 'string' || !edit.old_text.length || typeof edit.new_text !== 'string') throw failure('INVALID_ARGUMENTS');
           const first = text.indexOf(edit.old_text);
           if (first < 0) throw failure('PATCH_CONTEXT_MISMATCH');
           if (!edit.replace_all && text.indexOf(edit.old_text, first + edit.old_text.length) >= 0) throw failure('PATCH_AMBIGUOUS');
@@ -216,12 +229,17 @@ export async function applyTextPatch(args) {
       next = normalizeNewlines(text, operation.newline || 'preserve', originalMeta.newline);
     }
     let nextBuffer = next === null ? null : Buffer.from(next, 'utf8');
+    if (nextBuffer) textMetadata(nextBuffer);
     if (nextBuffer && (operation.bom ?? originalMeta?.bom ?? false)) nextBuffer = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), nextBuffer]);
     prepared.push({ target, relative, action, original, nextBuffer, beforeSha });
   }
   const written = [];
   try {
     for (const item of prepared) {
+      // Revalidate immediately before writing, including changes by editors
+      // outside this server during preparation of a multi-file patch.
+      const current = await readFile(item.target).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
+      if ((current === null ? null : createHash('sha256').update(current).digest('hex')) !== item.beforeSha) throw failure('FILE_VERSION_CONFLICT');
       if (item.action === 'delete') { await rm(item.target); written.push(item); continue; }
       await mkdir(path.dirname(item.target), { recursive: true });
       const temp = `${item.target}.mcp-${process.pid}-${Date.now()}.tmp`;

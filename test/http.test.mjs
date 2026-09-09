@@ -270,6 +270,7 @@ test("rejects invalid tool input through the MCP schema", async () => {
 
 test('Chrome child loss leaves HTTP/native tools operational and restores the browser', async () => {
   await withClient(async client => {
+    const before = await (await fetch(`${URL_BASE}/healthz`)).json();
     const crash = await client.callTool({ name: 'chrome_devtools_echo', arguments: { message: '__crash__' } });
     assert.equal(crash.isError, true);
     const health = await (await fetch(`${URL_BASE}/healthz`)).json();
@@ -278,7 +279,9 @@ test('Chrome child loss leaves HTTP/native tools operational and restores the br
     assert.ok(health.degraded_components.includes('chrome'));
     assert.equal(health.components.chrome.healthy, false);
     assert.equal(health.components.command.healthy, true);
-    assert.equal(health.components.desktop.healthy, true);
+    // A preceding capture may have faulted on a suspended RDP display. Chrome
+    // recovery must preserve that independent component's actual state.
+    assert.equal(health.components.desktop.healthy, before.components.desktop.healthy);
     const unavailable = await client.callTool({ name: 'chrome_devtools_echo', arguments: { message: 'not-replayed' } });
     assert.equal(JSON.parse(unavailable.content[0].text).error, 'CHROME_UNAVAILABLE');
     const command = await client.callTool({ name: 'run_command', arguments: { command: 'echo native-alive' } });

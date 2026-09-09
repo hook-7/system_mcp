@@ -35,19 +35,22 @@ export async function gitStatus(args = {}) {
   const cwd = path.resolve(args.cwd || process.env.USERPROFILE || process.cwd());
   const root = await findGitRoot(cwd);
   if (!root) return { root: null, is_git: false, branch: null, upstream: null, head: null, clean: true, changes: [] };
-  const [statusResult, headResult, upstreamResult] = await Promise.all([
-    git(root, ['status', '--porcelain=v1', '-b']),
+  const [statusResult, headResult, upstreamResult, branchResult] = await Promise.all([
+    git(root, ['status', '--porcelain=v1', '-z']),
     git(root, ['rev-parse', 'HEAD'], { allowFailure: true }),
     git(root, ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{upstream}'], { allowFailure: true }),
+    git(root, ['symbolic-ref', '--quiet', '--short', 'HEAD'], { allowFailure: true }),
   ]);
-  const lines = statusResult.stdout.replace(/\r/g, '').split('\n').filter(Boolean);
-  const header = lines[0]?.startsWith('## ') ? lines.shift().slice(3) : '';
-  const branch = header.split('...')[0].split(' ')[0] || null;
-  const changes = lines.map(line => {
+  if (statusResult.truncated) throw failure('GIT_STATUS_TOO_LARGE');
+  const lines = statusResult.stdout.split('\0').filter(Boolean);
+  const branch = branchResult.code === 0 ? branchResult.stdout.trim() : null;
+  const changes = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
     const index = line.slice(0, 1), worktree = line.slice(1, 2), raw = line.slice(3);
-    const renameParts = raw.split(' -> ');
-    return { index, worktree, path: renameParts.at(-1), original_path: renameParts.length > 1 ? renameParts[0] : null };
-  });
+    const original = /[RC]/.test(index + worktree) ? lines[++i] : null;
+    changes.push({ index, worktree, path: raw, original_path: original });
+  }
   return { root, is_git: true, branch, upstream: upstreamResult.code === 0 ? upstreamResult.stdout.trim() : null,
     head: headResult.code === 0 ? headResult.stdout.trim() : null, clean: changes.length === 0, changes };
 }
@@ -112,7 +115,7 @@ export async function gitDiff(args = {}) {
   const cwd = path.resolve(args.cwd || process.env.USERPROFILE || process.cwd());
   const root = await findGitRoot(cwd);
   if (!root) throw failure('NOT_A_GIT_REPOSITORY');
-  const argv = ['diff', '--no-ext-diff', '--no-color', `--unified=${Math.max(0, Math.min(args.context_lines ?? 3, 20))}`];
+  const argv = ['diff', '--no-ext-diff', '--no-textconv', '--no-color', `--unified=${Math.max(0, Math.min(args.context_lines ?? 3, 20))}`];
   if (args.staged) argv.push('--cached');
   if (args.pathspec?.length) argv.push('--', ...args.pathspec);
   const result = await git(root, argv, { maxBytes: 12 * 1024 * 1024 });

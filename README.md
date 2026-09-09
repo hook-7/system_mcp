@@ -138,6 +138,10 @@ The server exposes 24 built-in tools (13 Windows-control tools plus 11 coding/jo
 
 `start_job` is for non-interactive builds/tests that may exceed a single HTTP request. It returns a persistent job ID immediately and uses the same three command execution slots as `run_command`. HTTP disconnects do not cancel jobs. `read_job` resumes persisted logs by cursor; `cancel_job` kills the managed process tree. Job records/logs live under `%LOCALAPPDATA%\OpenAI\windows-computer-control\jobs`; logs are capacity-bounded and report truncation. A service shutdown terminates active jobs; unfinished records observed after restart are marked `interrupted` and are never replayed automatically.
 
+Each long job has its own Windows Job Object, so cancellation also stops descendants when process-tree enumeration is unavailable. Output applies disk backpressure, and log write failures are reported as `JOB_LOG_UNAVAILABLE`. `read_job.max_bytes` is a soft page target: one complete JSON event (up to 64 KiB extra) may be returned to keep cursors on event boundaries. Keep the returned cursor unchanged for the next read. Finished history retains up to 500 jobs; logs default to 20 MiB each.
+
+Concurrent MCP patch calls are serialized and revalidate file versions before writing. Duplicate paths in one patch are rejected. This prevents competing MCP edits from accepting the same old version; it is not a filesystem lock against external editors. Git status preserves literal Unicode and spaced paths, including rename sources.
+
 `project_context` reports the Git root/status, only the `AGENTS.md` files applicable from project root to the requested working directory, and discovered build/test entry points with their source files. `git_diff` is read-only and paginated.
 
 ### Planning and software-engineering skills
@@ -165,6 +169,12 @@ An unlocked desktop can have no foreground window; `desktop_state` remains avail
 `npm test` covers HTTP cancellation, bounded queues/output, process descendants, worker reuse, Chrome recovery/pagination/list changes, audit recovery and log rotation. Tests needing unavailable display capture or a missing Codex executable explicitly skip those checks.
 
 For a dedicated interactive validation run, execute `node ops/validation/validate-live.mjs` in the logged-in desktop. It starts an isolated service on port 18767 and briefly opens a dedicated test window, then restores prior focus/cursor and cleans up. Results are written under ignored `.validation/`. Set `VALIDATION_EXISTING=1` and `VALIDATION_PORT=8765` to validate a deployed instance. A report distinguishes `core_ok`, desktop input, browser read-only access and overall `ok`; it does not claim an end-to-end ChatGPT tunnel call.
+
+Run `node ops/validation/validate-coding.mjs --long` for a real 310-second command, client disconnect/reconnect, patch/test/diff loop and preservation of an existing user edit. It creates a disposable repository and retains its report under `.validation/`. Set `VALIDATION_EXISTING=1` to exercise the deployed service instead of an isolated server. Run `node ops/validation/validate-discovery.mjs` to compare deployed tools and every Skill resource with disk and check tunnel liveness. Both are **local HTTP** validation, not proof of ChatGPT-originated calls. Model-level planning scenarios are in `ops/validation/planning-scenarios.md` and require the refreshed ChatGPT plugin.
+
+## Later phases
+
+Phase 2 retains persistent terminals/stdin/Windows ConPTY, Git worktrees and task isolation, and queryable task summaries with validation records. Phase 3 retains artifact previews/delivery and Windows UI Automation. These are roadmap items, not capabilities claimed by the first release. The MCP does not control ChatGPT's context compaction or run autonomous reasoning after the conversation ends.
 
 ## Automatic local deployment
 
