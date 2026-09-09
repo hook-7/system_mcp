@@ -65,11 +65,11 @@ if(-not(Test-Path (Join-Path $Destination '.git'))){throw 'Destination is not th
 $task=Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop
 if([IO.Path]::GetFullPath($task.Actions[0].WorkingDirectory) -ne $Destination){throw 'Service task does not target the deployment destination'}
 
-$sourceHead=(Git $Source @('rev-parse','HEAD'))[-1].Trim()
+$sourceHead=([string](Git $Source @('rev-parse','HEAD') | Select-Object -Last 1)).Trim()
 if($sourceHead -ne $CommitSha){throw "Source HEAD $sourceHead does not match requested commit $CommitSha"}
 $dirty=Git $Destination @('status','--porcelain','--untracked-files=no')
 if(@($dirty | Where-Object {$_ -and $_.Trim()}).Count -gt 0){throw 'Live repository has tracked local modifications; refusing automatic deployment'}
-$oldHead=(Git $Destination @('rev-parse','HEAD'))[-1].Trim()
+$oldHead=([string](Git $Destination @('rev-parse','HEAD') | Select-Object -Last 1)).Trim()
 
 if($oldHead -eq $CommitSha){
   $h=Verify-Service
