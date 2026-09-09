@@ -149,3 +149,7 @@ An unlocked desktop can have no foreground window; `desktop_state` remains avail
 `npm test` covers HTTP cancellation, bounded queues/output, process descendants, worker reuse, Chrome recovery/pagination/list changes, audit recovery and log rotation. Tests needing unavailable display capture or a missing Codex executable explicitly skip those checks.
 
 For a dedicated interactive validation run, execute `node ops/validation/validate-live.mjs` in the logged-in desktop. It starts an isolated service on port 18767 and briefly opens a dedicated test window, then restores prior focus/cursor and cleans up. Results are written under ignored `.validation/`. Set `VALIDATION_EXISTING=1` and `VALIDATION_PORT=8765` to validate a deployed instance. A report distinguishes `core_ok`, desktop input, browser read-only access and overall `ok`; it does not claim an end-to-end ChatGPT tunnel call.
+
+## Automatic local deployment
+
+Pushes to `main` run `.github/workflows/deploy-local.yml` on the dedicated `system-mcp` self-hosted Windows runner. The workflow tests the checkout, then deploys the exact commit to `C:\Users\war7n\Documents\ChatGPT\system_mcp` and verifies the MCP service and tunnel after restart.
