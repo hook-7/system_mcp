@@ -1,4 +1,4 @@
-﻿param(
+param(
   [Parameter(Mandatory=$true)][string]$Source,
   [Parameter(Mandatory=$true)][string]$CommitSha,
   [string]$Destination='C:\Users\war7n\Documents\ChatGPT\system_mcp',
@@ -16,7 +16,7 @@ function Git([string]$cwd,[string[]]$argv){
   $previous=$ErrorActionPreference
   try {
     $ErrorActionPreference='Continue'
-    $out=& $git -C $cwd @argv 2>&1
+    $out=& $git -c "safe.directory=$Source" -c "safe.directory=$Destination" -C $cwd @argv 2>&1
     $code=$LASTEXITCODE
   } finally {
     $ErrorActionPreference=$previous
