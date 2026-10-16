@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { mkdtemp, rm, readFile, rename, writeFile } from "node:fs/promises";
+import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -37,6 +38,7 @@ test.before(async () => {
     env: {
       ...process.env,
       WINDOWS_COMPUTER_HTTP_PORT: String(PORT),
+      WINDOWS_COMPUTER_HTTP_ALLOWED_HOSTS: "100.100.10.10,yangchao-pc.hs.0-9.fun",
       WINDOWS_COMPUTER_AUDIT_DIR: auditDirectory,
       WINDOWS_COMPUTER_CHROME_DEVTOOLS_COMMAND: process.execPath,
       WINDOWS_COMPUTER_CHROME_DEVTOOLS_ARGS: JSON.stringify([path.join(ROOT, "fixtures", "fake-chrome-devtools.mjs")]),
@@ -94,15 +96,27 @@ async function mcpPayload(response) {
   return JSON.parse(eventData || body);
 }
 
+async function statusWithHost(host) {
+  return new Promise((resolve, reject) => {
+    const request = httpRequest({ host: "127.0.0.1", port: PORT, path: "/healthz", headers: { host } }, response => {
+      response.resume();
+      response.once("end", () => resolve(response.statusCode));
+    });
+    request.once("error", reject);
+    request.end();
+  });
+}
+
 test("advertises native and proxied chrome-devtools tools with safety annotations", async () => {
   await withClient(async client => {
     const result = await client.listTools();
-    assert.equal(result.tools.length, 25);
+    assert.equal(result.tools.length, 34);
     const names = result.tools.map(tool => tool.name).sort();
     assert.deepEqual(names, [
       "apply_patch", "cancel_job", "chrome_devtools_echo", "click_mouse", "desktop_state", "drag_mouse", "focus_window", "git_diff", "git_status",
       "launch_application", "list_files", "list_jobs", "list_windows", "move_mouse", "open_url", "press_keys", "project_context", "read_file", "read_job",
       "run_command", "screenshot", "scroll_mouse", "search_text", "start_job", "type_text",
+      "vnc_click", "vnc_disconnect", "vnc_drag", "vnc_move_mouse", "vnc_press_keys", "vnc_screenshot", "vnc_scroll", "vnc_status", "vnc_type_text",
     ]);
     assert.equal(result.tools.find(tool => tool.name === "screenshot").annotations.readOnlyHint, true);
     assert.equal(result.tools.find(tool => tool.name === "run_command").annotations.destructiveHint, true);
@@ -114,12 +128,31 @@ test("accepts independent stateless requests without an MCP session id", async (
   assert.equal(listResponse.status, 200);
   assert.equal(listResponse.headers.get("mcp-session-id"), null);
   const listPayload = await mcpPayload(listResponse);
-  assert.equal(listPayload.result.tools.length, 25);
+  assert.equal(listPayload.result.tools.length, 34);
 
   const discoveryResponse = await rawMcp({ jsonrpc: "2.0", id: "openai-mcp-discover", method: "server/discover", params: {} });
   assert.equal(discoveryResponse.status, 200);
   const discoveryPayload = await mcpPayload(discoveryResponse);
   assert.equal(discoveryPayload.error.code, -32601);
+});
+
+test('VNC discovery and lazy status work over HTTP without a browser; invalid keys are not audited as text', async () => {
+  await withClient(async client => {
+    const status = await client.callTool({ name: 'vnc_status', arguments: {} });
+    assert.equal(status.isError, false);
+    assert.equal(JSON.parse(status.content[0].text).status, 'idle');
+    const marker = 'VNC_PRIVATE_INPUT_SHOULD_NOT_BE_AUDITED';
+    const result = await client.callTool({ name: 'vnc_press_keys', arguments: { keys: [marker] } });
+    assert.equal(result.isError, true);
+    const text = await readFile(path.join(auditDirectory, 'audit.jsonl'), 'utf8');
+    assert.ok(!text.includes(marker));
+  });
+});
+
+test("keeps Host validation enabled while allowing configured tailnet hosts", async () => {
+  assert.equal(await statusWithHost("untrusted.example"), 403);
+  assert.equal(await statusWithHost("100.100.10.10:8765"), 200);
+  assert.equal(await statusWithHost("yangchao-pc.hs.0-9.fun:8765"), 200);
 });
 
 test("advertises and serves multiple MCP skills", async () => {
@@ -132,11 +165,11 @@ test("advertises and serves multiple MCP skills", async () => {
   assert.match(initializePayload.result.instructions, /start with chrome_devtools_\*/);
 
   const listPayload = await mcpPayload(await rawMcp({ jsonrpc: "2.0", id: 20, method: "skills/list", params: {} }));
-  assert.equal(listPayload.result.skills.length, 3);
-  assert.deepEqual(listPayload.result.skills.map(skill => skill.frontmatter.name).sort(), ["browser-cdp-first", "planning", "software-engineering"]);
+  assert.equal(listPayload.result.skills.length, 4);
+  assert.deepEqual(listPayload.result.skills.map(skill => skill.frontmatter.name).sort(), ["browser-cdp-first", "planning", "software-engineering", "vnc-visual-control"]);
   const skill = listPayload.result.skills.find(skill => skill.frontmatter.name === "browser-cdp-first");
   assert.ok(skill);
-  assert.match(skill.frontmatter.description, /autonomous Windows visual-input fallback/);
+  assert.match(skill.frontmatter.description, /remote VNC visual fallback/);
   assert.match(skill.resources[0].digest, /^sha256:[0-9a-f]{64}$/);
 
   const getPayload = await mcpPayload(await rawMcp({
@@ -149,7 +182,7 @@ test("advertises and serves multiple MCP skills", async () => {
   }));
   assert.equal(readPayload.result.contents.length, 1);
   assert.equal(readPayload.result.contents[0].uri, skill.uri);
-  assert.match(readPayload.result.contents[0].text, /autonomously fall back to the native Windows/);
+  assert.match(readPayload.result.contents[0].text, /vnc-visual-control/);
 });
 
 test("accepts connector-qualified tool names", async () => {

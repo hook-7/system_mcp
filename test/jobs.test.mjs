@@ -95,7 +95,10 @@ test('cancel_job terminates the owned descendant process tree', async () => {
     const encoded = Buffer.from(childScript, 'utf16le').toString('base64');
     const job = await manager.start({ shell: 'powershell', cwd: root, timeout_ms: 600000, max_log_bytes: 1024 * 1024,
       command: `$p=Start-Process powershell.exe -WindowStyle Hidden -ArgumentList '-NoProfile','-EncodedCommand','${encoded}' -PassThru; Write-Output $p.Id; Start-Sleep -Seconds 60`, artifacts: [] });
-    const deadline = Date.now() + 5000;
+    // Concurrent service/tunnel tests also compile Windows Job Object guards.
+    // Allow their startup budget, while still requiring an actual descendant
+    // before cancelling and verifying that its delayed write never happens.
+    const deadline = Date.now() + 15000;
     // Wait until PowerShell actually launches and reports its descendant;
     // status=running is set before spawn and would make this test vacuous.
     let descendantStarted = false;

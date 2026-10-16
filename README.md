@@ -12,7 +12,7 @@ The server is HTTP-only. It does not contain a Codex stdio configuration or a lo
 - Desktop actions require an unlocked interactive Windows session. `run_command` remains available when the desktop is unavailable.
 - Desktop calls remain serialized. Command calls use bounded concurrency with 3 independent execution slots; up to 32 additional commands may wait and queued command calls expire after 10 seconds. Execution deadlines start after dequeueing. Cancellation removes queued work; interrupted actions are never replayed automatically.
 - Browser tools are discovered from and forwarded to the official `chrome-devtools-mcp` child process.
-- The MCP Skills extension automatically discovers bundled skills. The current set is `browser-cdp-first`, `software-engineering`, and `planning`; each skill and bundled resource is exposed with a SHA-256 digest.
+- The MCP Skills extension automatically discovers bundled skills. The current set is `browser-cdp-first`, `vnc-visual-control`, `software-engineering`, and `planning`; each skill and bundled resource is exposed with a SHA-256 digest.
 - Audit events are written to `%LOCALAPPDATA%\OpenAI\windows-computer-control\audit.jsonl`.
 - Command bodies and typed text are stored only as length and SHA-256. Invalid arguments and unknown-tool arguments are not logged. Raw child stderr and exception messages are not persisted.
 - Proxied browser arguments are audited only as argument-key names; values are not copied into the audit log.
@@ -41,6 +41,15 @@ Endpoints:
 
 The port can be changed through `WINDOWS_COMPUTER_HTTP_PORT`. The host is intentionally fixed to `127.0.0.1`.
 
+When a trusted loopback proxy such as Tailscale Serve forwards requests with a tailnet Host header, set
+`WINDOWS_COMPUTER_HTTP_ALLOWED_HOSTS` to a comma-separated allowlist of exact hostnames or IP addresses.
+This extends Host-header validation without changing the loopback-only listener. For example:
+
+```powershell
+[Environment]::SetEnvironmentVariable('WINDOWS_COMPUTER_HTTP_ALLOWED_HOSTS', '100.100.10.10,yangchao-pc.hs.0-9.fun', 'User')
+tailscale serve --bg --yes --tcp=8765 tcp://127.0.0.1:8765
+```
+
 ## Configure OpenAI Secure MCP Tunnel
 
 Create a tunnel in [OpenAI Platform tunnel settings](https://platform.openai.com/settings/organization/tunnels) and create a separate runtime API key with Tunnels Read + Use.
@@ -57,7 +66,58 @@ Initialize the HTTP profile and run the official diagnostics:
 .\ops\setup-tunnel.ps1 -TunnelId tunnel_0123456789abcdef0123456789abcdef
 ```
 
-The profile is named `windows-computer-control`, targets `http://127.0.0.1:8765/mcp`, and exposes the tunnel-client operator UI on loopback port `8766`.
+The first profile is named `windows-computer-control`, targets `http://127.0.0.1:8765/mcp`, and exposes the tunnel-client operator UI on loopback port `8766`. Every enabled tunnel connects to the same MCP service; desktop, browser, jobs, permissions and concurrency limits are shared.
+
+Add a second tunnel using the existing key:
+
+```powershell
+.\ops\setup-tunnel.ps1 -Profile windows-computer-control-2 -TunnelId tunnel_abcdef0123456789abcdef0123456789
+```
+
+For a separate runtime key or organization:
+
+```powershell
+.\ops\set-runtime-api-key.ps1 -ApiKeyEnv SECOND_TUNNEL_API_KEY
+.\ops\setup-tunnel.ps1 -Profile windows-computer-control-2 -TunnelId tunnel_abcdef0123456789abcdef0123456789 -ApiKeyEnv SECOND_TUNNEL_API_KEY -OrganizationId org-example
+```
+
+The setup script stages the official profile, runs `doctor` using that tunnel's selected credentials, then saves it and updates `%LOCALAPPDATA%\OpenAI\windows-computer-control\tunnels.json`. A failed diagnostic leaves the previous profile and list intact. Updates retain an existing entry's port and credentials unless explicitly supplied. New ports are allocated from `8766`, excluding registered ports and the MCP port; an occupied new port is rejected (choose another with `-HealthPort`). The first addition preserves an existing legacy profile.
+
+Example configuration (runtime keys are environment references, never inline values):
+
+```json
+{
+  "version": 1,
+  "tunnels": [
+    { "profile": "windows-computer-control", "healthPort": 8766, "apiKeyEnv": "CONTROL_PLANE_API_KEY", "enabled": true },
+    { "profile": "windows-computer-control-2", "healthPort": 8767, "apiKeyEnv": "SECOND_TUNNEL_API_KEY", "organizationId": "org-example", "enabled": true }
+  ]
+}
+```
+
+Profiles hold the tunnel IDs in the official profile directory (normally `%APPDATA%\tunnel-client` on Windows; `TUNNEL_CLIENT_PROFILE_DIR` overrides it). The list controls the selected credential variable, organization, health port and enabled state. `apiKeyEnv` defaults to `CONTROL_PLANE_API_KEY`; `enabled` defaults to `true`. Omitted `organizationId` uses the selected key's default organization; pass `-OrganizationId ''` to clear an existing value. Profile names contain letters, numbers, `_` or `-`, starting with a letter or number. Names are unique case-insensitively, and all listed health ports must be distinct and differ from the MCP port.
+
+Set `WINDOWS_COMPUTER_TUNNELS_CONFIG` to choose another list, or pass `-ConfigPath` during setup and configure the same path for the supervisor. Setup can create an explicitly selected new file. At runtime, an explicitly selected missing, unreadable or invalid file fails startup. With no default list, the existing `WINDOWS_COMPUTER_TUNNEL_PROFILE` (default `windows-computer-control`), key and port `8766` remain supported. An empty list, or all entries disabled, runs only MCP.
+
+Enable, disable or remove an entry atomically with the management script. Removal only updates the local list; it does not delete the Platform tunnel or its official local profile.
+
+```powershell
+.\ops\manage-tunnel.ps1 -Profile windows-computer-control-2 -Action Disable
+.\ops\manage-tunnel.ps1 -Profile windows-computer-control-2 -Action Enable
+.\ops\manage-tunnel.ps1 -Profile windows-computer-control-2 -Action Remove
+```
+
+Enabling first runs the official `doctor` command with the entry's selected credentials. A failure preserves the previous list. Configuration and credentials are read once at supervisor startup; current-user credential values take precedence over inherited process values. After adding, modifying, enabling, disabling or removing entries, restart the installed service:
+
+```powershell
+.\ops\restart-service.ps1
+node ops/validation/doctor-tunnels.mjs
+node ops/validation/check-tunnels.mjs
+```
+
+`check-tunnels` reports every entry in `tunnels[]` and succeeds only when the MCP process and every enabled tunnel match the checkout, supervisor, executable and profile, and pass liveness, readiness and a successful control-plane poll. It requires Windows process-inspection permissions. These checks establish local runtime health; verify actual ChatGPT calls through each configured connection separately.
+
+Service logs identify failures by profile. `RUNTIME_KEY_MISSING` affects only the named tunnel; set its configured key and restart. `TUNNEL_PORT_IN_USE` requires a free port. `TUNNEL_PROCESS_MISMATCH` means a listener is absent or belongs to a different process/profile. `PROCESS_INSPECTION_FAILED` means the checker could not read Windows process state. Fix invalid configuration before restarting; the service never silently falls back from an invalid list.
 
 ## Install login autostart
 
@@ -67,7 +127,7 @@ Run this only after the tunnel profile and runtime key pass `doctor`:
 .\ops\install-autostart.ps1
 ```
 
-The scheduled task runs only for the logged-in user through Windows Script Host, so login does not create or depend on a terminal window. It starts the HTTP MCP, verifies its PID through `/healthz`, then starts `tunnel-client`; either process exiting causes the pair to restart. Windows Job Objects own service and command descendants so exits do not leave orphan helpers. Desktop actions share a hidden persistent PowerShell worker; each command has an independent bounded runner.
+The scheduled task runs only for the logged-in user through Windows Script Host, so login does not create or depend on a terminal window. It starts the HTTP MCP, verifies its PID through `/healthz`, waits for the existing Chrome discovery grace period, then starts all enabled tunnel clients. A tunnel failure retries that profile after five seconds while MCP and other tunnels keep running. MCP exit stops the tunnel group and restarts the service after five seconds. Shutdown cancels all retries. Windows Job Objects own service and command descendants so service exits do not leave orphan helpers. Desktop actions share a hidden persistent PowerShell worker; each command has an independent bounded runner.
 
 Service logs are stored at `%LOCALAPPDATA%\OpenAI\windows-computer-control\service.log`. Both service and audit logs rotate at 10 MiB and retain five historical files. Audit events include queue and execution durations. New actions fail with `AUDIT_UNAVAILABLE` if their start cannot be recorded.
 
@@ -124,13 +184,94 @@ Remote debugging grants broad access to the selected Chrome profile, including s
 
 ## Tools
 
-The server exposes 24 built-in tools (13 Windows-control tools plus 11 coding/job tools) plus every tool dynamically advertised by `chrome-devtools-mcp`:
+### Remote browser over SSH
+
+`ops/install-cdp-tunnel.ps1` installs a hidden, reconnecting login task that forwards
+`127.0.0.1:16003` through the existing SSH alias `h.0-9.fun` to the remote browser's
+`127.0.0.1:16003`. It uses existing SSH credentials and requires a known host key.
+The remote SSH policy must allow this destination; the reviewed helper
+`ops/enable-remote-cdp-forwarding.sh` requires remote sudo, backs up the inspected
+configuration, validates it, and reloads SSH with rollback on failure.
+
+Set the current-user `WINDOWS_COMPUTER_CHROME_DEVTOOLS_ARGS` to
+`["-y","chrome-devtools-mcp@latest","--browserUrl=http://127.0.0.1:16003"]`
+and run `ops/restart-service.ps1`. The supervisor reads the current-user browser
+command/arguments at startup, so this works without signing out of Windows.
+`chrome_devtools_*` then controls the remote browser; desktop input and `open_url`
+still operate on the local Windows host. The SSH listener is loopback-only.
+The tunnel task is named `OpenAI Browser CDP Tunnel`; stop/disable that task when
+remote access is no longer needed. Restore `--autoConnect` in the browser args
+and restart the service to return to local Chrome.
+
+For the remote KasmVNC desktop, also permit `127.0.0.1:16000` in the remote
+`Hook` user's SSH `PermitOpen` list. The sudo helper
+`ops/enable-remote-vnc-forwarding.sh` extends the exact CDP-only configuration
+with backup, validation, and rollback. Then run:
+
+```powershell
+.\ops\install-cdp-tunnel.ps1 -LocalPort 16000 -RemotePort 16000 -TaskName 'OpenAI Browser VNC Tunnel'
+```
+
+Open `http://127.0.0.1:16000/vnc.html` locally for a human VNC web viewer.
+MCP clients can instead use `vnc_*` directly, without Codex or a foreground
+browser window. The Windows desktop tools still target local Windows.
+The VNC task has the same reconnect/login behavior as the CDP task and can be
+stopped/disabled independently. Its listener is also loopback-only.
+
+The server exposes 33 built-in tools (13 Windows-control tools, 11 coding/job tools, and 9 remote VNC tools) plus every tool dynamically advertised by `chrome-devtools-mcp`:
 
 - Read: `desktop_state`, `screenshot`, `list_windows`
 - Desktop input: `focus_window`, `move_mouse`, `click_mouse`, `drag_mouse`, `scroll_mouse`, `type_text`, `press_keys`
 - Launching: `launch_application`, `open_url`
 - Command line: `run_command`
 - Browser: every upstream tool is exposed as `chrome_devtools_<upstream name>` to avoid collisions; descriptions, JSON Schemas, annotations, results, and errors are otherwise forwarded unchanged
+
+### Remote VNC tools
+
+The VNC client uses `playwright-core` with an installed local Chrome in an
+independent headless context. No browser download, user Chrome profile, Codex
+browser API, or foreground desktop focus is needed. The configured remote
+desktop is shared with human viewers; actions from different viewers can still
+interfere. The background client never requests a remote resolution change.
+
+| Tool | Input / result |
+| --- | --- |
+| `vnc_status` | Configuration, state, dimensions and last error; does not launch Chrome. |
+| `vnc_screenshot` | On-demand connection; remote desktop PNG, native pixel width/height, `screenshot_id`. |
+| `vnc_move_mouse` | `screenshot_id`, `x`, `y`. |
+| `vnc_click` | Same coordinates plus `button` and `clicks`. |
+| `vnc_drag` | Screenshot ID, `from_x/from_y`, `to_x/to_y`, `button`, `duration_ms`. |
+| `vnc_scroll` | Screenshot ID and coordinates, `delta_x/delta_y`; positive means right/down. |
+| `vnc_type_text` | Unicode `text`; replaces remote clipboard and pastes into focused control, without Enter. |
+| `vnc_press_keys` | `keys`, e.g. `["CTRL","L"]` or `["ENTER"]`; optional bounded `repeat`. |
+| `vnc_disconnect` | Closes project VNC client; leaves the remote browser and SSH task running. |
+
+Input calls return a new screenshot by default; set `return_screenshot=false`
+to omit it. Observe the returned image before choosing the next action. Inputs
+are not replayed after timeouts, cancellation or reconnects. Old connection or
+resized-desktop screenshot IDs are refused; request `vnc_screenshot` again.
+Images are compositor captures of the remote framebuffer, excluding viewer
+controls. They are returned inline, not written to the audit log or disk.
+Text auditing stores only length/SHA-256, and key auditing only counts/repeat.
+
+Operator settings (read at service startup, including current-user settings):
+
+- `WINDOWS_COMPUTER_VNC_URL`: default `http://127.0.0.1:16000/vnc.html`. Tools cannot supply a different URL.
+- `WINDOWS_COMPUTER_VNC_BROWSER_PATH`: optional installed Chrome executable path. Missing Chrome returns `VNC_BROWSER_NOT_FOUND`; no automatic installation.
+
+VNC connections have a 15-second initialization deadline and a separate serial
+queue. `/healthz.components.vnc` is healthy while idle; VNC failures degrade only
+that component. Read `skills/vnc-visual-control/SKILL.md` for model-facing usage.
+After deployment run **Scan Tools** in each existing ChatGPT plugin connection
+to refresh imported schemas/skills. Local HTTP discovery and live VNC validation
+do not prove that an existing client snapshot has been refreshed.
+
+Run `node ops/validation/validate-vnc.mjs` against the deployed MCP for a
+disposable isolated-page test of real VNC screenshot, Unicode paste, keys,
+click, scroll, drag, reconnect and stale-coordinate refusal. It verifies outcomes
+through CDP, cleans up the temporary page/client, and saves its report and PNG
+evidence under ignored `.validation/vnc-live/`. The test replaces the remote
+clipboard with generated test text and uses the shared remote pointer/focus.
 
 ### Coding files and long-running jobs
 
@@ -178,4 +319,4 @@ Phase 2 retains persistent terminals/stdin/Windows ConPTY, Git worktrees and tas
 
 ## Automatic local deployment
 
-Pushes to `main` run `.github/workflows/deploy-local.yml` on the dedicated `system-mcp` self-hosted Windows runner. The workflow tests the checkout, then deploys the exact commit to `C:\Users\war7n\Documents\ChatGPT\system_mcp` and verifies the MCP service and tunnel after restart.
+Pushes to `main` run `.github/workflows/deploy-local.yml` on the dedicated `system-mcp` self-hosted Windows runner. The workflow tests the checkout, then deploys the exact commit to `C:\Users\war7n\Documents\ChatGPT\system_mcp` and verifies the MCP service and every enabled tunnel after restart. Deployment succeeds only when the entire configured set passes; the failure report identifies individual profiles.

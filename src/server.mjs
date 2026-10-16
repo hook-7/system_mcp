@@ -17,6 +17,7 @@ import { JobManager } from './core/job-manager.mjs';
 import { TaskQueue, failure } from './core/task-queue.mjs';
 import { RotatingLog } from './core/rotating-log.mjs';
 import { SkillRegistry } from './core/skill-registry.mjs';
+import { createVncTools } from './core/vnc-tools.mjs';
 import { runCommand, startJobGuard } from './core/processes.mjs';
 import { PROJECT_ROOT, SKILLS_DIR } from './paths.mjs';
 
@@ -28,6 +29,8 @@ const AUDIT_FILE = path.join(AUDIT_DIR, "audit.jsonl");
 const JOB_DIR = process.env.WINDOWS_COMPUTER_JOB_DIR || path.join(AUDIT_DIR, "jobs");
 const HOST = process.env.WINDOWS_COMPUTER_HTTP_HOST || "127.0.0.1";
 const PORT = Number(process.env.WINDOWS_COMPUTER_HTTP_PORT || "8765");
+const EXTRA_ALLOWED_HOSTS = (process.env.WINDOWS_COMPUTER_HTTP_ALLOWED_HOSTS || "")
+  .split(",").map(value => value.trim()).filter(Boolean);
 const CONNECTOR_TOOL_PREFIX = "windows_computer_control.";
 
 const SkillsListRequestSchema = z.object({
@@ -50,6 +53,7 @@ const chrome = new ChromeProxy();
 const auditLog = new RotatingLog(AUDIT_FILE);
 const jobManager = new JobManager({ queue: commandQueue, directory: JOB_DIR });
 const codingTools = createCodingTools(jobManager);
+const vncTools = createVncTools();
 const skillRegistry = await new SkillRegistry({ root: SKILLS_DIR }).load();
 const shutdownController = new AbortController();
 const startedAt = Date.now();
@@ -125,6 +129,7 @@ const toolDefinitions = [
   },
 ];
 toolDefinitions.push(...codingTools.definitions);
+toolDefinitions.push(...vncTools.definitions);
 
 function chromeDefinitions() {
   return chrome.tools.map(tool => ({ ...tool, name: 'chrome_devtools_' + tool.name, title: 'Chrome DevTools: ' + (tool.title || tool.name) }));
@@ -137,7 +142,8 @@ function textContent(value) {
 
 function sanitizedArgs(name, args) {
   const safe = { ...args };
-  if (name === "type_text" && typeof safe.text === "string") safe.text = { length: safe.text.length, sha256: createHash("sha256").update(safe.text).digest("hex") };
+  if (["type_text", "vnc_type_text"].includes(name) && typeof safe.text === "string") safe.text = { length: safe.text.length, sha256: createHash("sha256").update(safe.text).digest("hex") };
+  if (name === 'vnc_press_keys') return { key_count: safe.keys?.length, repeat: safe.repeat };
   if (name === "launch_application" && Array.isArray(safe.arguments)) safe.arguments = { count: safe.arguments.length };
   if (["run_command", "start_job"].includes(name) && typeof safe.command === "string") safe.command = { length: safe.command.length, sha256: createHash("sha256").update(safe.command).digest("hex") };
   if (name === "apply_patch" && Array.isArray(safe.operations)) safe.operations = safe.operations.map(operation => ({ path: operation.path, action: operation.action, expected_sha256: operation.expected_sha256 || null, has_content: typeof operation.content === "string", edits: operation.edits?.length || 0 }));
@@ -167,6 +173,7 @@ function validateArguments(name, args) {
 }
 
 async function callTool(name, args = {}, signal, timing) {
+  if (vncTools.has(name)) return vncTools.call(name, args, signal, timing, () => audit(name, args, null, 'started', timing));
   if (name === "open_url") {
     const u = new URL(args.url);
     if (!["http:", "https:"].includes(u.protocol)) throw new Error("Only http and https URLs are allowed.");
@@ -206,7 +213,7 @@ function createServer() {
       resources: {},
       extensions: { "io.modelcontextprotocol/skills": {} },
     },
-    instructions: "Use the bundled software-engineering skill for code work and the planning skill only when the user explicitly asks to plan before editing. Prefer structured project/file/Git/job tools over shell text manipulation when they fit. For Chrome/browser tasks, start with chrome_devtools_* and fall back to native Windows control when CDP cannot reach the required UI. Verify outcomes, preserve existing user changes, respect host-required confirmations, and stay within the user's requested scope.",
+    instructions: "Use the bundled software-engineering skill for code work and the planning skill only when the user explicitly asks to plan before editing. Prefer structured project/file/Git/job tools over shell text manipulation when they fit. For Chrome/browser tasks, start with chrome_devtools_*. For the configured remote browser's visual surfaces, use the vnc-visual-control skill and vnc_* tools, starting with vnc_screenshot. Native Windows desktop tools target the local host, not the remote browser. Verify outcomes, preserve existing user changes, respect host-required confirmations, and stay within the user's requested scope.",
   });
 
   server.setRequestHandler(SkillsListRequestSchema, async request => skillRegistry.list(request.params?.cursor));
@@ -258,7 +265,7 @@ function createServer() {
     } catch (error) {
       const code = signal.aborted ? 'CANCELLED' : (/^[A-Z_]+$/.test(error.code || '') ? error.code : 'TOOL_FAILED');
       await audit(known ? name : 'unknown', args, false, code, timing).catch(() => {});
-      return { content: textContent({ error: code, message: code === 'CANCELLED' || code === 'DESKTOP_WORKER_LOST' ? 'Operation interrupted; partial effects may remain. Do not replay automatically.' : code }), isError: true };
+      return { content: textContent({ error: code, message: code === 'CANCELLED' || code === 'DESKTOP_WORKER_LOST' || name.startsWith('vnc_') ? 'Operation failed or interrupted; partial effects may remain. Do not replay input automatically. Inspect vnc_status and get a fresh screenshot.' : code }), isError: true };
     }
   });
   return server;
@@ -296,6 +303,7 @@ function healthSnapshot() {
     },
     command: { status: shuttingDown || commandQueueState.closed ? 'stopped' : 'ready', healthy: !shuttingDown && !commandQueueState.closed, critical: true, queue: commandQueueState },
     jobs: { status: shuttingDown ? 'stopping' : 'ready', healthy: !shuttingDown, critical: false, ...jobManager.state },
+    vnc: { ...vncTools.controller.state, critical: false },
   };
   const degradedComponents = Object.entries(components).filter(([, state]) => !state.healthy).map(([name]) => name);
   return {
@@ -307,7 +315,10 @@ function healthSnapshot() {
   };
 }
 
-const app = createMcpExpressApp({ host: HOST });
+const app = createMcpExpressApp({
+  host: HOST,
+  allowedHosts: [...new Set(["127.0.0.1", "localhost", "[::1]", ...EXTRA_ALLOWED_HOSTS])],
+});
 
 app.get("/healthz", (_req, res) => {
   res.json(healthSnapshot());
@@ -351,7 +362,7 @@ async function shutdown() {
   if (stopping) return; stopping = true;
   shutdownController.abort(); desktopQueue.close(); commandQueue.close();
   const forcedExit = setTimeout(() => process.exit(1), 10_000);
-  await Promise.allSettled([new Promise(resolve => httpServer.close(resolve)), jobManager.stop(), desktopWorker.stop(), chrome.stop()]);
+  await Promise.allSettled([new Promise(resolve => httpServer.close(resolve)), jobManager.stop(), desktopWorker.stop(), chrome.stop(), vncTools.controller.stop()]);
   await auditLog.flush();
   clearTimeout(forcedExit); process.exit(0);
 }

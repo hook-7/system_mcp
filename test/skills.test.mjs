@@ -9,7 +9,7 @@ import { PROJECT_ROOT, SKILLS_DIR } from '../src/paths.mjs';
 test('multi-skill registry discovers, gets, reads and digests all bundled skills', async () => {
   const registry = await new SkillRegistry({ root: SKILLS_DIR }).load();
   const listed = registry.list();
-  assert.deepEqual(listed.skills.map(skill => skill.frontmatter.name).sort(), ['browser-cdp-first', 'planning', 'software-engineering']);
+  assert.deepEqual(listed.skills.map(skill => skill.frontmatter.name).sort(), ['browser-cdp-first', 'planning', 'software-engineering', 'vnc-visual-control']);
   for (const skill of listed.skills) {
     assert.match(skill.digest, /^sha256:[0-9a-f]{64}$/); assert.ok(skill.summary); assert.ok(skill.resources.length >= 1);
     assert.deepEqual(registry.get(skill.uri).skill, skill);
