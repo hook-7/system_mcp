@@ -1,6 +1,7 @@
 $ErrorActionPreference = 'Stop'
-$target = 'C:\Users\war7n\.codex\plugins\cache\personal\windows-computer-control'
-$expectedParent = 'C:\Users\war7n\.codex\plugins\cache\personal'
+if ([string]::IsNullOrWhiteSpace($env:USERPROFILE)) { throw 'USERPROFILE is not set' }
+$expectedParent = Join-Path $env:USERPROFILE '.codex\plugins\cache\personal'
+$target = Join-Path $expectedParent 'windows-computer-control'
 
 if (Test-Path -LiteralPath $target) {
   $resolvedTarget = (Resolve-Path -LiteralPath $target).Path

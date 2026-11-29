@@ -1,10 +1,11 @@
 param(
-  [string]$SshHost = 'h.0-9.fun',
+  [string]$SshHost = $env:WINDOWS_COMPUTER_SSH_HOST,
   [ValidateRange(1, 65535)][int]$LocalPort = 16003,
   [ValidateRange(1, 65535)][int]$RemotePort = 16003,
   [string]$TaskName = 'OpenAI Browser CDP Tunnel'
 )
 $ErrorActionPreference = 'Stop'
+if ([string]::IsNullOrWhiteSpace($SshHost)) { throw 'Specify -SshHost or WINDOWS_COMPUTER_SSH_HOST.' }
 if ($SshHost -notmatch '^[A-Za-z0-9_.@-]+$' -or $SshHost.StartsWith('-')) { throw 'Invalid SSH host.' }
 $root = Split-Path -Parent $PSScriptRoot
 $launcher = Join-Path $root 'runtime\run-cdp-tunnel.vbs'

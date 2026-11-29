@@ -43,10 +43,10 @@ The port can be changed through `WINDOWS_COMPUTER_HTTP_PORT`. The host is intent
 
 When a trusted loopback proxy such as Tailscale Serve forwards requests with a tailnet Host header, set
 `WINDOWS_COMPUTER_HTTP_ALLOWED_HOSTS` to a comma-separated allowlist of exact hostnames or IP addresses.
-This extends Host-header validation without changing the loopback-only listener. For example:
+This extends Host-header validation without changing the loopback-only listener. These example addresses must be replaced with your own exact hosts. Host allowlisting is not authentication: only expose the service through a trusted, access-controlled proxy or tunnel. For example:
 
 ```powershell
-[Environment]::SetEnvironmentVariable('WINDOWS_COMPUTER_HTTP_ALLOWED_HOSTS', '100.100.10.10,yangchao-pc.hs.0-9.fun', 'User')
+[Environment]::SetEnvironmentVariable('WINDOWS_COMPUTER_HTTP_ALLOWED_HOSTS', '192.0.2.10,mcp-host.example.invalid', 'User')
 tailscale serve --bg --yes --tcp=8765 tcp://127.0.0.1:8765
 ```
 
@@ -187,11 +187,11 @@ Remote debugging grants broad access to the selected Chrome profile, including s
 ### Remote browser over SSH
 
 `ops/install-cdp-tunnel.ps1` installs a hidden, reconnecting login task that forwards
-`127.0.0.1:16003` through the existing SSH alias `h.0-9.fun` to the remote browser's
-`127.0.0.1:16003`. It uses existing SSH credentials and requires a known host key.
+`127.0.0.1:16003` through the existing SSH alias `browser-host.example.invalid` to the remote browser's
+`127.0.0.1:16003`. Supply your own SSH alias with `-SshHost` (or `WINDOWS_COMPUTER_SSH_HOST`); the example hostname is not a live host. It uses existing SSH credentials and requires a known host key.
 The remote SSH policy must allow this destination; the reviewed helper
 `ops/enable-remote-cdp-forwarding.sh` requires remote sudo, backs up the inspected
-configuration, validates it, and reloads SSH with rollback on failure.
+configuration, validates it, and reloads SSH with rollback on failure. Pass the authorized remote login as its sole argument (for example, `sudo sh ops/enable-remote-cdp-forwarding.sh remote-user`). Review the SSH configuration before running it.
 
 Set the current-user `WINDOWS_COMPUTER_CHROME_DEVTOOLS_ARGS` to
 `["-y","chrome-devtools-mcp@latest","--browserUrl=http://127.0.0.1:16003"]`
@@ -204,12 +204,12 @@ remote access is no longer needed. Restore `--autoConnect` in the browser args
 and restart the service to return to local Chrome.
 
 For the remote KasmVNC desktop, also permit `127.0.0.1:16000` in the remote
-`Hook` user's SSH `PermitOpen` list. The sudo helper
+remote SSH user's `PermitOpen` list. The sudo helper
 `ops/enable-remote-vnc-forwarding.sh` extends the exact CDP-only configuration
-with backup, validation, and rollback. Then run:
+with backup, validation, and rollback. Pass the same authorized login as its sole argument. Then run:
 
 ```powershell
-.\ops\install-cdp-tunnel.ps1 -LocalPort 16000 -RemotePort 16000 -TaskName 'OpenAI Browser VNC Tunnel'
+.\ops\install-cdp-tunnel.ps1 -SshHost browser-host.example.invalid -LocalPort 16000 -RemotePort 16000 -TaskName 'OpenAI Browser VNC Tunnel'
 ```
 
 Open `http://127.0.0.1:16000/vnc.html` locally for a human VNC web viewer.
@@ -319,4 +319,4 @@ Phase 2 retains persistent terminals/stdin/Windows ConPTY, Git worktrees and tas
 
 ## Automatic local deployment
 
-Pushes to `main` run `.github/workflows/deploy-local.yml` on the dedicated `system-mcp` self-hosted Windows runner. The workflow tests the checkout, then deploys the exact commit to `C:\Users\war7n\Documents\ChatGPT\system_mcp` and verifies the MCP service and every enabled tunnel after restart. Deployment succeeds only when the entire configured set passes; the failure report identifies individual profiles.
+The public repository does not run deployment jobs on a self-hosted runner. Use a separate private deployment repository with a dedicated Windows runner labelled `system-mcp`; only its `main` branch may run `.github/workflows/deploy-local.yml`. Do not register a personal workstation runner with a public repository. Configure Node.js on the runner PATH (or set the runner-local `SYSTEM_MCP_NODE_DIR` environment variable). The deploy script uses the installed service task's working directory unless `-Destination` is explicitly supplied. Review the exact commit before deployment. Keep hostnames, credentials, tunnel profiles and runtime/validation output outside Git. A deployment verifies MCP and all enabled tunnels after restart; failure triggers rollback.

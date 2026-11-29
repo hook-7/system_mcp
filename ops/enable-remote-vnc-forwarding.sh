@@ -1,14 +1,19 @@
 #!/bin/sh
 set -eu
+
+[ "$#" -eq 1 ] || { echo 'Usage: script <authorized-ssh-user>' >&2; exit 1; }
+ssh_user=$1
+case "$ssh_user" in ''|[-]*|*[!a-zA-Z0-9_.-]*) echo 'Invalid SSH user.' >&2; exit 1;; esac
+id "$ssh_user" >/dev/null 2>&1 || { echo 'SSH user not found.' >&2; exit 1; }
 [ "$(id -u)" = 0 ] || { echo 'Run this script with sudo.' >&2; exit 1; }
 target=/etc/ssh/sshd_config.d/trim_sshd.conf
 sshd=/usr/sbin/sshd
-expected='AllowTcpForwarding no
+expected="AllowTcpForwarding no
 
-Match User Hook
+Match User $ssh_user
     AllowTcpForwarding local
     PermitOpen 127.0.0.1:16003
-Match all'
+Match all"
 [ "$(cat "$target")" = "$expected" ] || {
   echo 'SSH configuration changed; inspect it before applying.' >&2; exit 1;
 }
@@ -25,19 +30,19 @@ rollback() {
 }
 trap rollback EXIT
 trap 'exit 1' HUP INT TERM
-cat > "$target" <<'CONFIG'
+cat > "$target" <<CONFIG
 AllowTcpForwarding no
 
-Match User Hook
+Match User $ssh_user
     AllowTcpForwarding local
     PermitOpen 127.0.0.1:16003 127.0.0.1:16000
 Match all
 CONFIG
 "$sshd" -t
-effective=$("$sshd" -T -C user=Hook,host=localhost,addr=127.0.0.1)
+effective=$("$sshd" -T -C "user=$ssh_user,host=localhost,addr=127.0.0.1")
 printf '%s\n' "$effective" | grep -qx 'allowtcpforwarding local'
 printf '%s\n' "$effective" | grep -qx 'permitopen 127.0.0.1:16003 127.0.0.1:16000'
 systemctl reload "$service"
 systemctl is-active --quiet "$service"
 trap - EXIT HUP INT TERM
-printf 'Enabled Hook forwarding only to CDP 16003 and VNC 16000. Backup: %s\n' "$backup"
+printf 'Enabled %s forwarding only to CDP 16003 and VNC 16000. Backup: %s\n' "$ssh_user" "$backup"

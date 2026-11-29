@@ -1,8 +1,6 @@
 # Project structure and migration status
 
-This directory is the live project root deployed by the `OpenAI Windows Computer Control` scheduled task:
-
-`C:\Users\war7n\Documents\ChatGPT\system_mcp`
+The live project root is the working directory of the installed `OpenAI Windows Computer Control` scheduled task. Keep the machine-specific path in local configuration, not the repository.
 
 The earlier preview/original `windows-computer-control` and `windows-computer-control-restructured` directories were retired after validation. Do not use them as deployment targets.
 
@@ -20,7 +18,7 @@ The earlier preview/original `windows-computer-control` and `windows-computer-co
 
 ## Current deployment model
 
-Pushes to `main` trigger `.github/workflows/deploy-local.yml` on the dedicated `YANGCHAO-PC-system-mcp` self-hosted runner. The workflow:
+Deployment jobs are permitted only in a private deployment repository on `main`, using a dedicated Windows runner labelled `system-mcp`. Do not register a personal runner with a public repository. The workflow:
 
 1. checks out full Git history;
 2. installs dependencies and runs the complete test suite;

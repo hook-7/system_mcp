@@ -4,3 +4,21 @@
 .validation/
 tmp/
 .vscode/
+
+# Local environment and credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+*.p12
+id_rsa*
+id_ed25519*
+credentials.json
+secrets.json
+*.local.json
+config.local.*
+tunnels.json
+.ssh/
+*.jsonl

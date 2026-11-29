@@ -1,12 +1,15 @@
 param(
   [Parameter(Mandatory=$true)][string]$Source,
   [Parameter(Mandatory=$true)][string]$CommitSha,
-  [string]$Destination='C:\Users\war7n\Documents\ChatGPT\system_mcp',
+  [string]$Destination,
   [string]$TaskName='OpenAI Windows Computer Control'
 )
 
 $ErrorActionPreference='Stop'
 $Source=[IO.Path]::GetFullPath($Source)
+$task=Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop
+if(-not $Destination){$Destination=$task.Actions[0].WorkingDirectory}
+if([string]::IsNullOrWhiteSpace($Destination)){throw 'No deployment destination; specify -Destination or configure the service task working directory'}
 $Destination=[IO.Path]::GetFullPath($Destination)
 $git=(Get-Command git.exe -ErrorAction Stop).Source
 $npm=(Get-Command npm.cmd -ErrorAction Stop).Source
@@ -80,7 +83,6 @@ function Start-And-Verify([string]$ExpectedVersion) {
 
 if(-not(Test-Path (Join-Path $Source '.git'))){throw 'Actions checkout is not a Git worktree'}
 if(-not(Test-Path (Join-Path $Destination '.git'))){throw 'Destination is not the live Git repository'}
-$task=Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop
 if([IO.Path]::GetFullPath($task.Actions[0].WorkingDirectory) -ne $Destination){throw 'Service task does not target the deployment destination'}
 
 $sourceHead=([string](Git $Source @('rev-parse','HEAD') | Select-Object -Last 1)).Trim()
