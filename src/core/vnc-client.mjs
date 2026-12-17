@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { chromium } from 'playwright-core';
+import { IS_WINDOWS } from '../paths.mjs';
 import { failure } from './task-queue.mjs';
 
 export function vncConfiguration(env = process.env) {
@@ -10,10 +11,18 @@ export function vncConfiguration(env = process.env) {
   // prevents these settings from changing the human viewer's preferences.
   for (const [key, value] of Object.entries({ resize: 'off', shared: 'true', autoconnect: 'true', view_only: 'false',
     clipboard_seamless: 'false', clipboard_up: 'true', clipboard_down: 'false', enable_hidpi: 'false' })) url.searchParams.set(key, value);
-  const executablePath = env.WINDOWS_COMPUTER_VNC_BROWSER_PATH || [
+  const candidates = IS_WINDOWS ? [
     path.join(env.PROGRAMFILES || 'C:\\Program Files', 'Google', 'Chrome', 'Application', 'chrome.exe'),
     path.join(env.LOCALAPPDATA || '', 'Google', 'Chrome', 'Application', 'chrome.exe'),
-  ].find(candidate => existsSync(candidate));
+  ] : [
+    '/usr/bin/google-chrome',
+    '/usr/bin/google-chrome-stable',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+    '/snap/bin/chromium',
+    '/usr/bin/microsoft-edge',
+  ];
+  const executablePath = env.WINDOWS_COMPUTER_VNC_BROWSER_PATH || candidates.find(candidate => existsSync(candidate));
   return { url: url.href, executablePath };
 }
 

@@ -1,11 +1,23 @@
 import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { powershell, psArgs, terminateProcessTree } from './processes.mjs';
-import { RUNTIME_DIR } from '../paths.mjs';
+import { IS_WINDOWS, RUNTIME_DIR, defaultDataDir } from '../paths.mjs';
 import { httpPort, tunnelError } from './tunnel-config.mjs';
 
 export function tunnelClientPath(env = process.env) {
-  return env.TUNNEL_CLIENT_PATH || path.join(env.LOCALAPPDATA || '', 'OpenAI', 'tunnel-client', 'tunnel-client.exe');
+  if (env.TUNNEL_CLIENT_PATH) return env.TUNNEL_CLIENT_PATH;
+  if (IS_WINDOWS) return path.join(env.LOCALAPPDATA || '', 'OpenAI', 'tunnel-client', 'tunnel-client.exe');
+  const home = env.HOME || os.homedir() || '';
+  const candidates = [
+    path.join(home, '.local', 'bin', 'tunnel-client'),
+    path.join(defaultDataDir(env), '..', 'tunnel-client', 'tunnel-client'),
+    '/usr/local/bin/tunnel-client',
+    '/usr/bin/tunnel-client',
+  ];
+  return candidates.find(candidate => existsSync(candidate)) || 'tunnel-client';
 }
 export function profileDirectory(env = process.env) {
   // Go's os.UserConfigDir uses APPDATA on Windows (not ~/.config).
@@ -16,7 +28,9 @@ export function profileDirectory(env = process.env) {
 // Output is private to the caller. Never attach it (or child stderr) to errors.
 export async function capture(executable, args, { env = process.env, input, timeoutMs = 15000 } = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(executable, args, { env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    const detached = !IS_WINDOWS;
+    const child = spawn(executable, args, { env, detached, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    if (detached && child.pid) child._pgid = child.pid;
     let stdout = '', failed = false;
     const fail = code => {
       if (failed) return;
@@ -35,8 +49,37 @@ export async function capture(executable, args, { env = process.env, input, time
   });
 }
 
-export async function readUserEnvironment(names) {
-  if (!names.length || process.platform !== 'win32') return {};
+function parseEnvFile(text) {
+  const values = {};
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const eq = line.indexOf('=');
+    if (eq <= 0) continue;
+    const key = line.slice(0, eq).trim();
+    let value = line.slice(eq + 1).trim();
+    if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
+      value = value.slice(1, -1);
+    }
+    if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) values[key] = value;
+  }
+  return values;
+}
+
+export async function readUserEnvironment(names, env = process.env) {
+  if (!names.length) return {};
+  if (process.platform !== 'win32') {
+    const envFile = env.WINDOWS_COMPUTER_ENV_FILE || path.join(defaultDataDir(env), 'env');
+    let text;
+    try { text = await readFile(envFile, 'utf8'); }
+    catch (error) { if (error.code === 'ENOENT') return {}; throw tunnelError('USER_ENVIRONMENT_READ_FAILED'); }
+    const parsed = parseEnvFile(text);
+    const result = {};
+    for (const name of new Set(names)) {
+      if (typeof parsed[name] === 'string' && parsed[name].trim()) result[name] = parsed[name];
+    }
+    return result;
+  }
   const result = await capture(powershell, [...psArgs, '-File', path.join(RUNTIME_DIR, 'read-user-env.ps1')],
     { input: JSON.stringify([...new Set(names)]) });
   if (result.code !== 0) throw tunnelError('USER_ENVIRONMENT_READ_FAILED');

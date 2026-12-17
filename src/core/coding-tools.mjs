@@ -1,4 +1,5 @@
 import * as z from 'zod/v4';
+import { DEFAULT_SHELL, SUPPORTED_SHELLS } from '../paths.mjs';
 import { applyTextPatch, listFiles, readTextFile, searchText } from './file-tools.mjs';
 import { gitDiff, gitStatus, projectContext } from './project-context.mjs';
 
@@ -22,7 +23,7 @@ export function createCodingTools(jobManager) {
       })).min(1).max(100),
     }, annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false } },
     { name: 'start_job', title: 'Start a reconnectable job', description: 'Start a non-interactive build/test command. The job continues across HTTP disconnects and can run longer than five minutes.', inputSchema: {
-      shell: z.enum(['powershell', 'cmd']).default('powershell'), command: z.string().min(1).max(20000), cwd: z.string().optional(),
+      shell: z.enum(SUPPORTED_SHELLS).default(DEFAULT_SHELL), command: z.string().min(1).max(20000), cwd: z.string().optional(),
       timeout_ms: z.number().int().min(1000).max(7 * 24 * 60 * 60 * 1000).default(2 * 60 * 60 * 1000),
       max_log_bytes: z.number().int().min(1024 * 1024).max(100 * 1024 * 1024).default(20 * 1024 * 1024), artifacts: z.array(z.string()).max(100).default([]),
     }, annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true } },

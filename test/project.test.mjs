@@ -7,9 +7,10 @@ import path from 'node:path';
 import { applyTextPatch, readTextFile } from '../src/core/file-tools.mjs';
 import { gitDiff, gitStatus, projectContext } from '../src/core/project-context.mjs';
 import { runCommandLocal } from '../src/core/processes.mjs';
+import { DEFAULT_SHELL, GIT_EXECUTABLE } from '../src/paths.mjs';
 
 function git(root, ...args) {
-  const result = spawnSync('git.exe', ['-C', root, ...args], { encoding: 'utf8', windowsHide: true });
+  const result = spawnSync(GIT_EXECUTABLE, ['-C', root, ...args], { encoding: 'utf8', windowsHide: true });
   if (result.status !== 0) throw new Error(result.stderr || 'git failed');
   return result.stdout;
 }
@@ -50,9 +51,9 @@ test('project coding loop preserves pre-existing user changes while editing, tes
 
     const before = await readTextFile({ root, path: 'calc.mjs' });
     await applyTextPatch({ root, operations: [{ path: 'calc.mjs', action: 'update', expected_sha256: before.version.sha256, edits: [{ old_text: 'return a + b;', new_text: 'return a * b;' }] }] });
-    const testResult = await runCommandLocal({ shell: 'powershell', command: 'npm test', cwd: root, timeout_ms: 15000, max_output_chars: 10000 });
+    const testResult = await runCommandLocal({ shell: DEFAULT_SHELL, command: 'npm test', cwd: root, timeout_ms: 15000, max_output_chars: 10000 });
     assert.equal(testResult.exit_code, 0); assert.match(testResult.stdout, /tests-ok/);
-    const diffCheck = await runCommandLocal({ shell: 'powershell', command: 'git diff --check', cwd: root, timeout_ms: 10000, max_output_chars: 10000 });
+    const diffCheck = await runCommandLocal({ shell: DEFAULT_SHELL, command: 'git diff --check', cwd: root, timeout_ms: 10000, max_output_chars: 10000 });
     assert.equal(diffCheck.exit_code, 0);
 
     const status = await gitStatus({ cwd: root });

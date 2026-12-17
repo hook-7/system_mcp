@@ -6,11 +6,12 @@ import { PROJECT_ROOT, SKILLS_DIR } from '../../src/paths.mjs';
 import { checkTunnels } from './check-tunnels.mjs';
 
 const base = `http://127.0.0.1:${process.env.VALIDATION_PORT || process.env.WINDOWS_COMPUTER_HTTP_PORT || 8765}`;
+const authHeader = process.env.WINDOWS_COMPUTER_BEARER_TOKEN ? { Authorization: `Bearer ${process.env.WINDOWS_COMPUTER_BEARER_TOKEN}` } : {};
 let id = 0;
 async function request(method, params = {}) {
   const response = await fetch(base + '/mcp', {
     method: 'POST', signal: AbortSignal.timeout(10000),
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', ...authHeader },
     body: JSON.stringify({ jsonrpc: '2.0', id: ++id, method, params })
   });
   const text = await response.text();

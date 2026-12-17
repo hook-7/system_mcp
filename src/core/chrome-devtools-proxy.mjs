@@ -5,13 +5,14 @@ import path from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { ToolListChangedNotificationSchema } from '@modelcontextprotocol/sdk/types.js';
+import { defaultDataDir } from '../paths.mjs';
 import { ROOT } from './processes.mjs';
 import { failure } from './task-queue.mjs';
 
 export class ChromeProxy {
   constructor({ configuration, retryMs = 1000, connectMs = 30_000, cachePath } = {}) {
     this.configuration = configuration; this.retryMs = retryMs; this.connectMs = connectMs;
-    this.cachePath = cachePath === null ? null : (cachePath || process.env.WINDOWS_COMPUTER_CHROME_TOOL_CACHE || path.join(process.env.LOCALAPPDATA || os.tmpdir(), 'OpenAI', 'windows-computer-control', 'chrome-tools.json'));
+    this.cachePath = cachePath === null ? null : (cachePath || process.env.WINDOWS_COMPUTER_CHROME_TOOL_CACHE || path.join(defaultDataDir(), 'chrome-tools.json'));
     this.tools = this.loadCache(); this.client = null; this.transport = null;
     this.status = 'stopped'; this.failures = 0; this.reconnects = 0;
     this.stopped = true; this.timer = null; this.connecting = null;

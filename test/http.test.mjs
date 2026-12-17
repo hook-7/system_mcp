@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { DEFAULT_SHELL, IS_WINDOWS } from "../src/paths.mjs";
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const PORT = 18765;
@@ -197,9 +198,10 @@ test("accepts connector-qualified tool names", async () => {
   assert.doesNotMatch(payload.result.content[0].text, /Unknown tool/);
 });
 
-test("runs bounded PowerShell and CMD commands", async () => {
+test("runs bounded shell commands", async () => {
   await withClient(async client => {
-    for (const shell of ["powershell", "cmd"]) {
+    const shells = IS_WINDOWS ? ["powershell", "cmd"] : ["bash", "sh"];
+    for (const shell of shells) {
       const result = await client.callTool({ name: "run_command", arguments: { shell, command: "echo command-ok", timeout_ms: 10_000 } });
       assert.equal(result.isError, false);
       const payload = JSON.parse(result.content[0].text);
@@ -217,9 +219,13 @@ test("forwards chrome-devtools tool calls and results", async () => {
   });
 });
 
-test("runs codex.exe non-interactively when installed", { skip: spawnSync('where.exe', ['codex.exe'], { windowsHide: true }).status !== 0 }, async () => {
+const codexCheck = IS_WINDOWS
+  ? spawnSync('where.exe', ['codex.exe'], { windowsHide: true })
+  : spawnSync('which', ['codex']);
+test("runs codex non-interactively when installed", { skip: codexCheck.status !== 0 }, async () => {
   await withClient(async client => {
-    const version = await client.callTool({ name: "run_command", arguments: { command: "codex.exe --version", timeout_ms: 10_000 } });
+    const command = IS_WINDOWS ? "codex.exe --version" : "codex --version";
+    const version = await client.callTool({ name: "run_command", arguments: { command, timeout_ms: 10_000 } });
     assert.equal(version.isError, false);
     assert.match(JSON.parse(version.content[0].text).stdout, /codex-cli/);
 
@@ -228,10 +234,12 @@ test("runs codex.exe non-interactively when installed", { skip: spawnSync('where
 
 test('enforces timeout/output bounds', async () => {
   await withClient(async client => {
-    const timeout = await client.callTool({ name: "run_command", arguments: { command: "Start-Sleep -Seconds 2", timeout_ms: 200 } });
+    const sleepCmd = IS_WINDOWS ? "Start-Sleep -Seconds 2" : "sleep 2";
+    const timeout = await client.callTool({ name: "run_command", arguments: { command: sleepCmd, timeout_ms: 200 } });
     assert.equal(JSON.parse(timeout.content[0].text).timed_out, true);
 
-    const truncated = await client.callTool({ name: "run_command", arguments: { command: "Write-Output ('x' * 5000)", max_output_chars: 1000 } });
+    const outputCmd = IS_WINDOWS ? "Write-Output ('x' * 5000)" : `"${process.execPath}" -e "console.log('x'.repeat(5000))"`;
+    const truncated = await client.callTool({ name: "run_command", arguments: { command: outputCmd, max_output_chars: 1000 } });
     assert.equal(JSON.parse(truncated.content[0].text).stdout_truncated, true);
   });
 });
@@ -251,7 +259,7 @@ test('does not audit secrets from unknown tools, invalid input or browser values
     await client.callTool({ name: 'unknown', arguments: { secret } });
     await client.callTool({ name: 'move_mouse', arguments: { x: secret, y: 0 } });
     await client.callTool({ name: 'chrome_devtools_echo', arguments: { message: secret } });
-    await client.callTool({ name: 'run_command', arguments: { command: `Write-Output '${secret}'` } });
+    await client.callTool({ name: 'run_command', arguments: { command: IS_WINDOWS ? `Write-Output '${secret}'` : `printf '%s\\n' '${secret}'` } });
   });
   const log = await readFile(path.join(auditDirectory, 'audit.jsonl'), 'utf8');
   assert.equal(log.includes(secret), false);
@@ -263,7 +271,7 @@ test('cancels an active command on HTTP disconnect and admits the next call', as
   const pending = fetch(`${URL_BASE}/mcp`, {
     method: 'POST', signal: abort.signal,
     headers: { accept: 'application/json, text/event-stream', 'content-type': 'application/json' },
-    body: JSON.stringify({ jsonrpc: '2.0', id: 444, method: 'tools/call', params: { name: 'run_command', arguments: { command: 'Start-Sleep -Seconds 60' } } }),
+    body: JSON.stringify({ jsonrpc: '2.0', id: 444, method: 'tools/call', params: { name: 'run_command', arguments: { command: IS_WINDOWS ? 'Start-Sleep -Seconds 60' : 'sleep 60' } } }),
   }).then(r => r.text()).catch(() => {});
   for (let i = 0; i < 50; i++) {
     const health = await (await fetch(`${URL_BASE}/healthz`)).json();
@@ -381,7 +389,10 @@ test('coding file tools work through stateless MCP calls with conflict-safe vers
 test('start_job survives client/request boundaries and read_job reconnects by id', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'mcp-http-job-'));
   try {
-    const startedPayload = await mcpPayload(await rawMcp({ jsonrpc: '2.0', id: 410, method: 'tools/call', params: { name: 'start_job', arguments: { shell: 'powershell', cwd: root, timeout_ms: 360000, command: "Write-Output 'reconnect-start'; Start-Sleep -Milliseconds 400; Write-Output 'reconnect-done'" } } }));
+    const command = IS_WINDOWS
+      ? "Write-Output 'reconnect-start'; Start-Sleep -Milliseconds 400; Write-Output 'reconnect-done'"
+      : "echo reconnect-start; sleep 0.4; echo reconnect-done";
+    const startedPayload = await mcpPayload(await rawMcp({ jsonrpc: '2.0', id: 410, method: 'tools/call', params: { name: 'start_job', arguments: { shell: DEFAULT_SHELL, cwd: root, timeout_ms: 360000, command } } }));
     assert.equal(startedPayload.result.isError, false);
     const id = JSON.parse(startedPayload.result.content[0].text).id; assert.match(id, /^[0-9a-f-]{36}$/i);
     let final, events = [], cursor;

@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { JobManager } from '../src/core/job-manager.mjs';
 import { TaskQueue } from '../src/core/task-queue.mjs';
+import { DEFAULT_SHELL, IS_WINDOWS } from '../src/paths.mjs';
 
 test('small job log pages preserve complete large JSON events and Unicode across cursors', async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'mcp-job-pages-'));
@@ -35,7 +36,7 @@ test('unwritable job log is reported instead of claiming successful verified out
   let release;
   const blocker = queue.run(() => new Promise(resolve => { release = resolve; }));
   try {
-    const job = await manager.start({ shell: 'cmd', cwd: root, timeout_ms: 10000, command: 'echo output', artifacts: [] });
+    const job = await manager.start({ shell: IS_WINDOWS ? 'cmd' : 'sh', cwd: root, timeout_ms: 10000, command: 'echo output', artifacts: [] });
     await mkdir(manager.logPath(job.id));
     release(); await blocker;
     const done = await waitJob(manager, job.id);
@@ -49,7 +50,7 @@ test('job execution deadline terminates a running command and persists timed_out
   const queue = new TaskQueue({ concurrency: 1 });
   const manager = new JobManager({ queue, directory: root }); await manager.init();
   try {
-    const job = await manager.start({ shell: 'powershell', cwd: root, timeout_ms: 2000, command: "Write-Output 'started'; Start-Sleep -Seconds 60", artifacts: [] });
+    const job = await manager.start({ shell: DEFAULT_SHELL, cwd: root, timeout_ms: 2000, command: IS_WINDOWS ? "Write-Output 'started'; Start-Sleep -Seconds 60" : "echo started; sleep 60", artifacts: [] });
     const done = await waitJob(manager, job.id);
     assert.equal(done.status, 'timed_out'); assert.equal(done.timed_out, true); assert.equal(done.exit_code, null);
     assert.equal(JSON.parse(await readFile(manager.recordPath(job.id), 'utf8')).status, 'timed_out');
@@ -71,8 +72,11 @@ test('jobs accept >5 minute deadlines, persist logs/artifacts and reconnect by i
   const queue = new TaskQueue({ concurrency: 3, waitMs: 5000 });
   const manager = new JobManager({ queue, directory: path.join(root, 'records') }); await manager.init();
   try {
-    const job = await manager.start({ shell: 'powershell', cwd: root, timeout_ms: 360000, max_log_bytes: 1024 * 1024,
-      command: "Write-Output 'job-start'; Start-Sleep -Milliseconds 250; Set-Content -Encoding UTF8 artifact.txt 'done'; Write-Output 'job-done'", artifacts: ['artifact.txt'] });
+    const job = await manager.start({ shell: DEFAULT_SHELL, cwd: root, timeout_ms: 360000, max_log_bytes: 1024 * 1024,
+      command: IS_WINDOWS
+        ? "Write-Output 'job-start'; Start-Sleep -Milliseconds 250; Set-Content -Encoding UTF8 artifact.txt 'done'; Write-Output 'job-done'"
+        : "echo job-start; sleep 0.25; printf 'done' > artifact.txt; echo job-done",
+      artifacts: ['artifact.txt'] });
     assert.equal(job.timeout_ms, 360000); assert.ok(['queued', 'running'].includes(job.status));
     const done = await waitJob(manager, job.id); assert.equal(done.status, 'completed'); assert.equal(done.exit_code, 0);
     const first = await manager.read({ job_id: job.id, max_bytes: 200 });
@@ -90,11 +94,18 @@ test('cancel_job terminates the owned descendant process tree', async () => {
   const queue = new TaskQueue({ concurrency: 3, waitMs: 5000 });
   const manager = new JobManager({ queue, directory: path.join(root, 'records') }); await manager.init();
   try {
-    const escaped = marker.replaceAll("'", "''");
-    const childScript = `Start-Sleep -Seconds 3; [IO.File]::WriteAllText('${escaped}','unexpected')`;
-    const encoded = Buffer.from(childScript, 'utf16le').toString('base64');
-    const job = await manager.start({ shell: 'powershell', cwd: root, timeout_ms: 600000, max_log_bytes: 1024 * 1024,
-      command: `$p=Start-Process powershell.exe -WindowStyle Hidden -ArgumentList '-NoProfile','-EncodedCommand','${encoded}' -PassThru; Write-Output $p.Id; Start-Sleep -Seconds 60`, artifacts: [] });
+    let command;
+    if (IS_WINDOWS) {
+      const escaped = marker.replaceAll("'", "''");
+      const childScript = `Start-Sleep -Seconds 3; [IO.File]::WriteAllText('${escaped}','unexpected')`;
+      const encoded = Buffer.from(childScript, 'utf16le').toString('base64');
+      command = `$p=Start-Process powershell.exe -WindowStyle Hidden -ArgumentList '-NoProfile','-EncodedCommand','${encoded}' -PassThru; Write-Output $p.Id; Start-Sleep -Seconds 60`;
+    } else {
+      const q = value => `'${value.replaceAll("'", "'\\''")}'`;
+      command = `(sleep 3; printf unexpected > ${q(marker)}) & echo $!; sleep 60`;
+    }
+    const job = await manager.start({ shell: DEFAULT_SHELL, cwd: root, timeout_ms: 600000, max_log_bytes: 1024 * 1024,
+      command, artifacts: [] });
     // Concurrent service/tunnel tests also compile Windows Job Object guards.
     // Allow their startup budget, while still requiring an actual descendant
     // before cancelling and verifying that its delayed write never happens.
@@ -120,7 +131,9 @@ test('job logs are capacity bounded and report truncation', async () => {
   const queue = new TaskQueue({ concurrency: 3, waitMs: 5000 });
   const manager = new JobManager({ queue, directory: path.join(root, 'records') }); await manager.init();
   try {
-    const job = await manager.start({ shell: 'powershell', cwd: root, timeout_ms: 30000, max_log_bytes: 2048, command: "$x='x'*500; 1..20 | % { Write-Output $x }", artifacts: [] });
+    const job = await manager.start({ shell: DEFAULT_SHELL, cwd: root, timeout_ms: 30000, max_log_bytes: 2048,
+      command: IS_WINDOWS ? "$x='x'*500; 1..20 | % { Write-Output $x }" : `"${process.execPath}" -e "const x='x'.repeat(500);for(let i=0;i<20;i++)console.log(x)"`,
+      artifacts: [] });
     const done = await waitJob(manager, job.id); assert.equal(done.status, 'completed'); assert.equal(done.log_truncated, true); assert.ok(done.log_bytes <= 2048);
   } finally { await manager.stop(); queue.close(); await rm(root, { recursive: true, force: true }); }
 });
@@ -142,7 +155,7 @@ test('service shutdown terminates active jobs and records them as interrupted', 
   const queue = new TaskQueue({ concurrency: 3, waitMs: 5000 });
   const manager = new JobManager({ queue, directory: path.join(root, 'records') }); await manager.init();
   try {
-    const job = await manager.start({ shell: 'powershell', cwd: root, timeout_ms: 600000, max_log_bytes: 1024 * 1024, command: 'Start-Sleep -Seconds 60', artifacts: [] });
+    const job = await manager.start({ shell: DEFAULT_SHELL, cwd: root, timeout_ms: 600000, max_log_bytes: 1024 * 1024, command: IS_WINDOWS ? 'Start-Sleep -Seconds 60' : 'sleep 60', artifacts: [] });
     const deadline = Date.now() + 5000; while (manager.get(job.id).status !== 'running' && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 30));
     await manager.stop();
     assert.equal(manager.get(job.id).status, 'interrupted'); assert.equal(manager.get(job.id).error, 'SERVICE_SHUTDOWN');
@@ -156,7 +169,7 @@ test('reconnectable jobs share the existing three command execution slots', asyn
   const manager = new JobManager({ queue, directory: path.join(root, 'records') }); await manager.init();
   try {
     const jobs = [];
-    for (let i = 0; i < 4; i++) jobs.push(await manager.start({ shell: 'powershell', cwd: root, timeout_ms: 30000, max_log_bytes: 1024 * 1024, command: 'Start-Sleep -Milliseconds 1200', artifacts: [] }));
+    for (let i = 0; i < 4; i++) jobs.push(await manager.start({ shell: DEFAULT_SHELL, cwd: root, timeout_ms: 30000, max_log_bytes: 1024 * 1024, command: IS_WINDOWS ? 'Start-Sleep -Milliseconds 1200' : 'sleep 1.2', artifacts: [] }));
     const deadline = Date.now() + 5000;
     while (Date.now() < deadline && !(queue.state.active_count === 3 && queue.state.waiting === 1)) await new Promise(resolve => setTimeout(resolve, 20));
     assert.equal(queue.state.active_count, 3); assert.equal(queue.state.waiting, 1);
@@ -169,6 +182,6 @@ test('reconnectable jobs share the existing three command execution slots', asyn
 test('start_job rejects a cwd that is a file rather than a directory', async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'mcp-job-cwd-'));
   const queue = new TaskQueue({ concurrency: 3 }); const manager = new JobManager({ queue, directory: path.join(root, 'records') }); await manager.init();
-  try { const file = path.join(root, 'not-a-dir.txt'); await writeFile(file, 'x'); await assert.rejects(manager.start({ shell: 'powershell', cwd: file, timeout_ms: 10000, max_log_bytes: 1024 * 1024, command: 'echo nope', artifacts: [] }), { code: 'INVALID_CWD' }); }
+  try { const file = path.join(root, 'not-a-dir.txt'); await writeFile(file, 'x'); await assert.rejects(manager.start({ shell: DEFAULT_SHELL, cwd: file, timeout_ms: 10000, max_log_bytes: 1024 * 1024, command: 'echo nope', artifacts: [] }), { code: 'INVALID_CWD' }); }
   finally { await manager.stop(); queue.close(); await rm(root, { recursive: true, force: true }); }
 });

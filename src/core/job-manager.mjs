@@ -4,7 +4,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { failure } from './task-queue.mjs';
 import { terminateProcessTree } from './processes.mjs';
-import { RUNTIME_DIR } from '../paths.mjs';
+import { DEFAULT_SHELL, IS_WINDOWS, RUNTIME_DIR, defaultHomeDir } from '../paths.mjs';
 
 const DEFAULT_MAX_LOG_BYTES = 20 * 1024 * 1024;
 
@@ -72,12 +72,12 @@ export class JobManager {
   async start(args) {
     if (this.stopping) throw failure('SHUTTING_DOWN');
     const id = randomUUID();
-    const cwd = path.resolve(args.cwd || process.env.USERPROFILE || process.cwd());
+    const cwd = path.resolve(args.cwd || defaultHomeDir());
     const cwdInfo = await stat(cwd).catch(() => { throw failure('INVALID_CWD'); });
     if (!cwdInfo.isDirectory()) throw failure('INVALID_CWD');
     const controller = new AbortController();
     const record = {
-      id, status: 'queued', shell: args.shell || 'powershell', cwd, created_at: now(), started_at: null, completed_at: null,
+      id, status: 'queued', shell: args.shell || DEFAULT_SHELL, cwd, created_at: now(), started_at: null, completed_at: null,
       exit_code: null, timed_out: false, cancelled: false, interrupted: false, error: null,
       timeout_ms: args.timeout_ms, max_log_bytes: args.max_log_bytes || DEFAULT_MAX_LOG_BYTES, log_bytes: 0, log_truncated: false,
       command_length: args.command.length, command_sha256: createHash('sha256').update(args.command).digest('hex'), artifacts_requested: args.artifacts || [], artifacts: [],
@@ -126,9 +126,11 @@ export class JobManager {
     if (signal.aborted) throw failure('CANCELLED');
     record.status = 'running'; record.started_at = now(); await this.persist(record);
     if (signal.aborted) throw failure('CANCELLED');
+    const detached = !IS_WINDOWS;
     const child = spawn(process.execPath, [path.join(RUNTIME_DIR, 'job-runner.mjs')], {
-      cwd: record.cwd, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe']
+      cwd: record.cwd, detached, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe']
     });
+    if (detached && child.pid) child._pgid = child.pid;
     child.stdin.on('error', () => {});
     child.stdin.end(JSON.stringify({ shell: record.shell, cwd: record.cwd, command: args.command }));
     let stopping = null, timedOut = false, cancelled = false;

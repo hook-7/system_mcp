@@ -26,7 +26,7 @@ async function json(port, endpoint) {
 function alive(pid) { try { process.kill(pid, 0); return true; } catch { return false; } }
 
 test('two tunnel processes share MCP, recover independently, restart as a group after MCP loss, and stop cleanly',
-  { skip: process.platform !== 'win32', timeout: 90000 }, async t => {
+  { skip: process.platform !== 'win32' && process.platform !== 'linux', timeout: 90000 }, async t => {
     const directory = await mkdtemp(path.join(os.tmpdir(), 'control-supervisor-'));
     const slots = await Promise.all([listener(), listener(), listener()]);
     const [mcpPort, alphaPort, betaPort] = slots.map(server => server.address().port);

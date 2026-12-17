@@ -7,6 +7,7 @@ import { TaskQueue } from '../src/core/task-queue.mjs';
 import { RotatingLog } from '../src/core/rotating-log.mjs';
 import { runCommand } from '../src/core/processes.mjs';
 import { DesktopWorker } from '../src/core/desktop-worker.mjs';
+import { DEFAULT_SHELL, IS_WINDOWS } from '../src/paths.mjs';
 
 test('bounded queues reject overflow, expiry and cancellation without executing stale work', async () => {
   const queue = new TaskQueue({ limit: 2, waitMs: 50 });
@@ -60,11 +61,15 @@ test('log rotation serializes writers, bounds history and recovers after write f
 
 test('command capture drains large output with bounded retained memory and UTF-8', async () => {
   const start = process.memoryUsage().heapUsed;
-  const result = await runCommand({ shell: 'powershell', command: "$s='x'*8192;for($i=0;$i -lt 4096;$i++){[Console]::Out.Write($s);[Console]::Error.Write($s)}", timeout_ms: 30_000, max_output_chars: 1000 });
+  const flood = IS_WINDOWS
+    ? "$s='x'*8192;for($i=0;$i -lt 4096;$i++){[Console]::Out.Write($s);[Console]::Error.Write($s)}"
+    : `"${process.execPath}" -e "const s='x'.repeat(8192);for(let i=0;i<4096;i++){process.stdout.write(s);process.stderr.write(s)}"`;
+  const result = await runCommand({ shell: DEFAULT_SHELL, command: flood, timeout_ms: 30_000, max_output_chars: 1000 });
   assert.equal(result.exit_code, 0); assert.equal(result.stdout.length, 1000); assert.equal(result.stderr.length, 1000);
   assert.equal(result.stdout_truncated, true); assert.equal(result.stderr_truncated, true);
   assert.ok(process.memoryUsage().heapUsed - start < 24 * 1024 * 1024);
-  const unicode = await runCommand({ shell: 'powershell', command: "Write-Output '中文🙂'", timeout_ms: 5000, max_output_chars: 1000 });
+  const unicodeCmd = IS_WINDOWS ? "Write-Output '中文🙂'" : "printf '中文🙂\\n'";
+  const unicode = await runCommand({ shell: DEFAULT_SHELL, command: unicodeCmd, timeout_ms: 5000, max_output_chars: 1000 });
   assert.match(unicode.stdout, /中文🙂/);
 });
 
@@ -87,12 +92,18 @@ test('command cancellation kills owned descendants and prevents delayed effects'
   const dir = await mkdtemp(path.join(os.tmpdir(), 'control-cancel-'));
   const marker = path.join(dir, 'should-not-exist');
   const pidFile = path.join(dir, 'child-pid');
-  const descendant = `Start-Sleep -Seconds 4;[IO.File]::WriteAllText('${marker.replaceAll("'", "''")}','unexpected')`;
-  const encoded = Buffer.from(descendant, 'utf16le').toString('base64');
-  const command = `$p=Start-Process powershell.exe -WindowStyle Hidden -ArgumentList '-NoProfile','-EncodedCommand','${encoded}' -PassThru;[IO.File]::WriteAllText('${pidFile.replaceAll("'", "''")}',$p.Id);Start-Sleep -Seconds 60`;
+  let command;
+  if (IS_WINDOWS) {
+    const descendant = `Start-Sleep -Seconds 4;[IO.File]::WriteAllText('${marker.replaceAll("'", "''")}','unexpected')`;
+    const encoded = Buffer.from(descendant, 'utf16le').toString('base64');
+    command = `$p=Start-Process powershell.exe -WindowStyle Hidden -ArgumentList '-NoProfile','-EncodedCommand','${encoded}' -PassThru;[IO.File]::WriteAllText('${pidFile.replaceAll("'", "''")}',$p.Id);Start-Sleep -Seconds 60`;
+  } else {
+    const q = value => `'${value.replaceAll("'", "'\\''")}'`;
+    command = `(sleep 4; printf unexpected > ${q(marker)}) & echo $! > ${q(pidFile)}; sleep 60`;
+  }
   const controller = new AbortController();
   try {
-    const pending = assert.rejects(runCommand({shell:'powershell',command,timeout_ms:10_000,max_output_chars:1000},controller.signal),{code:'CANCELLED'});
+    const pending = assert.rejects(runCommand({ shell: DEFAULT_SHELL, command, timeout_ms: 10_000, max_output_chars: 1000 }, controller.signal), { code: 'CANCELLED' });
     for(let i=0;i<100;i++){if(await readFile(pidFile,'utf8').catch(()=>null))break;await new Promise(r=>setTimeout(r,50));}
     assert.ok(await readFile(pidFile,'utf8'));
     controller.abort();await pending;

@@ -320,3 +320,47 @@ Phase 2 retains persistent terminals/stdin/Windows ConPTY, Git worktrees and tas
 ## Automatic local deployment
 
 The public repository does not run deployment jobs on a self-hosted runner. Use a separate private deployment repository with a dedicated Windows runner labelled `system-mcp`; only its `main` branch may run `.github/workflows/deploy-local.yml`. Do not register a personal workstation runner with a public repository. Configure Node.js on the runner PATH (or set the runner-local `SYSTEM_MCP_NODE_DIR` environment variable). The deploy script uses the installed service task's working directory unless `-Destination` is explicitly supplied. Review the exact commit before deployment. Keep hostnames, credentials, tunnel profiles and runtime/validation output outside Git. A deployment verifies MCP and all enabled tunnels after restart; failure triggers rollback.
+
+## Linux and WSL deployment
+
+Linux (including WSL2 with systemd) is supported alongside Windows:
+
+- **Runtime environment**: Use `nvm` (`.nvmrc` pins Node.js `22`) and `uv` (if invoking Python tools via `run_command`/`start_job`). The Linux scripts in `ops/linux/` automatically resolve Node.js through `nvm` and include `uv` on the systemd service `PATH`.
+- **Default data/log directory**: `$XDG_DATA_HOME/openai/windows-computer-control` (default `~/.local/share/openai/windows-computer-control`), containing `audit.jsonl`, `service.log`, `jobs/`, `chrome-tools.json`, `tunnels.json`, and mode-`600` `env`.
+- **Shells**: `run_command` and `start_job` default to `bash` on Linux (`bash`, `sh`, and `powershell` via `pwsh` are supported).
+- **Desktop worker**: `runtime/control-linux.mjs` handles `launch_application`, `open_url`, and X11 desktop actions when `DISPLAY` and X11 tools (`xdotool`, `xrandr`, `wmctrl`, `maim`/`scrot`/`import`) are available; on headless Linux/WSL without X11 tools, GUI actions fail with `INTERACTIVE_SESSION_UNAVAILABLE` / `DESKTOP_CAPTURE_UNAVAILABLE` while all coding, job, Git, Chrome DevTools, VNC, and tunnel capabilities remain healthy.
+
+Install, manage, and verify on Linux/WSL:
+
+```bash
+nvm use
+npm ci
+npm test
+
+# Install and start the systemd --user supervisor service
+./ops/linux/install-service.sh
+
+# Optional: configure OpenAI Secure MCP Tunnel
+./ops/linux/set-runtime-api-key.sh
+./ops/linux/setup-tunnel.sh --tunnel-id tunnel_0123456789abcdef0123456789abcdef
+./ops/linux/restart-service.sh
+
+# Inspect status and logs
+systemctl --user status system-mcp.service
+tail -n 50 ~/.local/share/openai/windows-computer-control/service.log
+```
+
+### Public HTTPS exposure for Gemini Enterprise (OAuth 2.0 + Bearer)
+
+To connect from **Gemini Enterprise** (Custom MCP Server over Streamable HTTP) via your own reverse proxy (Nginx / Caddy + `frp` or SSH reverse tunnel):
+
+1. Enable built-in OAuth 2.0 (Authorization Code + PKCE `S256` + persistent `refresh_token`) and Bearer authentication:
+   ```bash
+   ./ops/linux/setup-gemini-oauth.sh --public-url https://mcp.example.com
+   ```
+   The server enforces fail-closed authentication whenever `WINDOWS_COMPUTER_PUBLIC_URL` is configured: unauthenticated requests to `/mcp` receive `401 Unauthorized` with RFC 9728 `WWW-Authenticate` metadata.
+2. Expose only `/mcp`, `/.well-known/`, and `/oauth/` over HTTPS with a publicly trusted CA certificate (keep `/healthz` private). Reference templates are provided under `ops/linux/templates/`:
+   - `ops/linux/templates/nginx-mcp.conf.example`
+   - `ops/linux/templates/caddy-mcp.Caddyfile.example`
+   - `ops/linux/templates/frpc-mcp.toml.example`
+3. In Google Cloud Console (**Gemini Enterprise → Data stores → Create data store → Custom MCP Server**), paste the printed **MCP Server URL**, **Authorization URL**, **Token URL**, **Client ID**, **Client Secret**, and scopes (`mcp offline_access`). During the OAuth popup, enter the generated **Operator Passphrase** to approve access.

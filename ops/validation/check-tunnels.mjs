@@ -1,11 +1,118 @@
+import { readdir, readFile, readlink } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { PROJECT_ROOT } from '../../src/paths.mjs';
+import { IS_WINDOWS, PROJECT_ROOT } from '../../src/paths.mjs';
 import { powershell, psArgs } from '../../src/core/processes.mjs';
 import { httpPort, loadTunnelConfig, tunnelError } from '../../src/core/tunnel-config.mjs';
 import { capture, cleanTunnelEnvironment, tunnelClientPath } from '../../src/core/tunnel-client.mjs';
 
+async function readLinuxProcess(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  try {
+    const [cmdlineRaw, statusRaw] = await Promise.all([
+      readFile(`/proc/${pid}/cmdline`),
+      readFile(`/proc/${pid}/status`, 'utf8'),
+    ]);
+    const argv = cmdlineRaw.toString('utf8').split('\0').filter(Boolean);
+    const ppid = Number(statusRaw.match(/^PPid:\s+(\d+)/m)?.[1] || 0);
+    const exe = await readlink(`/proc/${pid}/exe`).catch(() => null);
+    const cwd = await readlink(`/proc/${pid}/cwd`).catch(() => null);
+    return { pid, ppid, argv, exe, cwd };
+  } catch {
+    return null;
+  }
+}
+
+function hasScriptArg(proc, scriptPath) {
+  if (!proc?.argv?.length) return false;
+  const expected = path.resolve(scriptPath);
+  return proc.argv.some(arg => {
+    if (arg === expected) return true;
+    if (proc.cwd && !path.isAbsolute(arg)) {
+      try { return path.resolve(proc.cwd, arg) === expected; } catch { return false; }
+    }
+    return false;
+  });
+}
+
+function hasProfileArg(argv, profile) {
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === '--profile' && argv[i + 1] === profile) return true;
+    if (argv[i] === `--profile=${profile}`) return true;
+  }
+  return false;
+}
+
+async function linuxLoopbackListenerPids() {
+  const portToInodes = new Map();
+  try {
+    const table = await readFile('/proc/net/tcp', 'utf8');
+    for (const line of table.split('\n').slice(1)) {
+      const parts = line.trim().split(/\s+/);
+      if (parts.length < 10 || parts[3] !== '0A') continue;
+      const [hexIp, hexPort] = parts[1].split(':');
+      if (hexIp !== '0100007F') continue;
+      const port = parseInt(hexPort, 16);
+      const inode = parts[9];
+      if (!portToInodes.has(port)) portToInodes.set(port, new Set());
+      portToInodes.get(port).add(inode);
+    }
+  } catch {
+    throw tunnelError('PROCESS_INSPECTION_FAILED');
+  }
+  const inodeToPids = new Map();
+  const entries = await readdir('/proc');
+  for (const entry of entries) {
+    if (!/^\d+$/.test(entry)) continue;
+    const pid = Number(entry);
+    const fds = await readdir(`/proc/${pid}/fd`).catch(() => []);
+    for (const fd of fds) {
+      const target = await readlink(`/proc/${pid}/fd/${fd}`).catch(() => '');
+      const match = target.match(/^socket:\[(\d+)\]$/);
+      if (!match) continue;
+      const inode = match[1];
+      if (!inodeToPids.has(inode)) inodeToPids.set(inode, new Set());
+      inodeToPids.get(inode).add(pid);
+    }
+  }
+  const portToPids = new Map();
+  for (const [port, inodes] of portToInodes.entries()) {
+    const pids = new Set();
+    for (const inode of inodes) {
+      for (const pid of inodeToPids.get(inode) || []) pids.add(pid);
+    }
+    portToPids.set(port, [...pids]);
+  }
+  return portToPids;
+}
+
+async function inspectProcessesLinux({ config, env, serverPid, root }) {
+  const server = await readLinuxProcess(serverPid);
+  const supervisor = server ? await readLinuxProcess(server.ppid) : null;
+  const serverMatches = hasScriptArg(server, path.join(root, 'src', 'server.mjs'));
+  const supervisorMatches = hasScriptArg(supervisor, path.join(root, 'runtime', 'supervisor.mjs'));
+  const enabledTunnels = config.tunnels.filter(entry => entry.enabled);
+  const portToPids = enabledTunnels.length ? await linuxLoopbackListenerPids() : new Map();
+  const expectedExe = tunnelClientPath(env);
+  const expectedExeResolved = path.isAbsolute(expectedExe) ? path.resolve(expectedExe) : null;
+  const tunnels = [];
+  for (const entry of enabledTunnels) {
+    const pids = portToPids.get(entry.healthPort) || [];
+    const proc = pids.length === 1 ? await readLinuxProcess(pids[0]) : null;
+    const exeMatches = Boolean(proc && (expectedExeResolved ? proc.exe === expectedExeResolved : path.basename(proc.exe || '') === path.basename(expectedExe)));
+    const owned = Boolean(serverMatches && supervisorMatches && proc && hasProfileArg(proc.argv, entry.profile)
+      && exeMatches && proc.ppid === supervisor.pid);
+    tunnels.push({ profile: entry.profile, pid: proc?.pid ?? null, process_matches: owned });
+  }
+  return {
+    supervisor_pid: supervisor?.pid ?? null,
+    server_matches: Boolean(serverMatches && supervisorMatches),
+    tunnels,
+  };
+}
+
 async function inspectProcesses({ config, env, serverPid, root }) {
+  if (!IS_WINDOWS) return inspectProcessesLinux({ config, env, serverPid, root });
   const result = await capture(powershell, [...psArgs, '-File', fileURLToPath(new URL('./inspect-tunnel-processes.ps1', import.meta.url))],
     { input: JSON.stringify({ serverPid, root, executable: path.resolve(tunnelClientPath(env)),
       tunnels: config.tunnels.filter(entry => entry.enabled) }), timeoutMs: 20000 });

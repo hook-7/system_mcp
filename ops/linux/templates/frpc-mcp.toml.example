@@ -1,0 +1,14 @@
+# Example frpc configuration (run in WSL) to tunnel local 127.0.0.1:8765 to your public VPS.
+# On your VPS, run frps and point Nginx/Caddy to 127.0.0.1:8765 (bind frps/proxy to loopback only).
+
+serverAddr = "your-vps.example.com"
+serverPort = 7000
+auth.method = "token"
+auth.token = "REPLACE_WITH_STRONG_FRP_TOKEN"
+
+[[proxies]]
+name = "system-mcp"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = 8765
+remotePort = 8765

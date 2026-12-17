@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { access, readFile, readdir } from 'node:fs/promises';
 import path from 'node:path';
+import { GIT_EXECUTABLE, defaultHomeDir } from '../paths.mjs';
 import { failure } from './task-queue.mjs';
 
 async function capture(executable, argv, cwd, maxBytes = 8 * 1024 * 1024) {
@@ -19,20 +20,20 @@ async function capture(executable, argv, cwd, maxBytes = 8 * 1024 * 1024) {
   });
 }
 async function git(cwd, args, { allowFailure = false, maxBytes } = {}) {
-  const result = await capture('git.exe', ['-c', 'core.quotepath=false', '-C', cwd, ...args], cwd, maxBytes);
+  const result = await capture(GIT_EXECUTABLE, ['-c', 'core.quotepath=false', '-C', cwd, ...args], cwd, maxBytes);
   if (result.code !== 0 && !allowFailure) throw failure('GIT_FAILED');
   return result;
 }
 async function exists(file) { try { await access(file); return true; } catch { return false; } }
 
 export async function findGitRoot(cwd) {
-  const current = path.resolve(cwd || process.env.USERPROFILE || process.cwd());
+  const current = path.resolve(cwd || defaultHomeDir());
   const result = await git(current, ['rev-parse', '--show-toplevel'], { allowFailure: true });
   return result.code === 0 ? path.resolve(result.stdout.trim()) : null;
 }
 
 export async function gitStatus(args = {}) {
-  const cwd = path.resolve(args.cwd || process.env.USERPROFILE || process.cwd());
+  const cwd = path.resolve(args.cwd || defaultHomeDir());
   const root = await findGitRoot(cwd);
   if (!root) return { root: null, is_git: false, branch: null, upstream: null, head: null, clean: true, changes: [] };
   const [statusResult, headResult, upstreamResult, branchResult] = await Promise.all([
@@ -105,14 +106,14 @@ async function buildEntrypoints(root) {
 }
 
 export async function projectContext(args = {}) {
-  const cwd = path.resolve(args.cwd || process.env.USERPROFILE || process.cwd());
+  const cwd = path.resolve(args.cwd || defaultHomeDir());
   const status = await gitStatus({ cwd });
   const root = status.root || cwd;
   return { cwd, root, git: status, agents: await applicableAgentRules(status.root, cwd), entrypoints: await buildEntrypoints(root) };
 }
 
 export async function gitDiff(args = {}) {
-  const cwd = path.resolve(args.cwd || process.env.USERPROFILE || process.cwd());
+  const cwd = path.resolve(args.cwd || defaultHomeDir());
   const root = await findGitRoot(cwd);
   if (!root) throw failure('NOT_A_GIT_REPOSITORY');
   const argv = ['diff', '--no-ext-diff', '--no-textconv', '--no-color', `--unified=${Math.max(0, Math.min(args.context_lines ?? 3, 20))}`];

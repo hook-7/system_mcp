@@ -14,17 +14,18 @@ import { ChromeProxy } from './core/chrome-devtools-proxy.mjs';
 import { createCodingTools } from './core/coding-tools.mjs';
 import { DesktopWorker } from './core/desktop-worker.mjs';
 import { JobManager } from './core/job-manager.mjs';
+import { AuthManager, loadAuthConfig } from './core/oauth.mjs';
 import { TaskQueue, failure } from './core/task-queue.mjs';
 import { RotatingLog } from './core/rotating-log.mjs';
 import { SkillRegistry } from './core/skill-registry.mjs';
 import { createVncTools } from './core/vnc-tools.mjs';
 import { runCommand, startJobGuard } from './core/processes.mjs';
-import { PROJECT_ROOT, SKILLS_DIR } from './paths.mjs';
+import { DEFAULT_SHELL, PROJECT_ROOT, SKILLS_DIR, SUPPORTED_SHELLS, defaultDataDir } from './paths.mjs';
 
 const ROOT = PROJECT_ROOT;
 const packageMetadata = JSON.parse((await readFile(path.join(ROOT, "package.json"), "utf8")).replace(/^\uFEFF/, ""));
 const SERVER = { name: "windows-computer-control", version: packageMetadata.version };
-const AUDIT_DIR = process.env.WINDOWS_COMPUTER_AUDIT_DIR || path.join(process.env.LOCALAPPDATA || tmpdir(), "OpenAI", "windows-computer-control");
+const AUDIT_DIR = process.env.WINDOWS_COMPUTER_AUDIT_DIR || defaultDataDir();
 const AUDIT_FILE = path.join(AUDIT_DIR, "audit.jsonl");
 const JOB_DIR = process.env.WINDOWS_COMPUTER_JOB_DIR || path.join(AUDIT_DIR, "jobs");
 const HOST = process.env.WINDOWS_COMPUTER_HTTP_HOST || "127.0.0.1";
@@ -45,6 +46,8 @@ const SkillsGetRequestSchema = z.object({
 if (HOST !== "127.0.0.1") throw new Error("WINDOWS_COMPUTER_HTTP_HOST must be 127.0.0.1; non-loopback listeners are forbidden.");
 if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) throw new Error("WINDOWS_COMPUTER_HTTP_PORT must be an integer from 1 to 65535.");
 
+const authConfig = loadAuthConfig(process.env, path.join(AUDIT_DIR, 'oauth-tokens.json'));
+const authManager = new AuthManager(authConfig);
 const requestContext = new AsyncLocalStorage();
 const desktopQueue = new TaskQueue({ concurrency: 1 });
 const commandQueue = new TaskQueue({ concurrency: 3, waitMs: 10_000 });
@@ -58,6 +61,7 @@ const skillRegistry = await new SkillRegistry({ root: SKILLS_DIR }).load();
 const shutdownController = new AbortController();
 const startedAt = Date.now();
 await startJobGuard();
+await authManager.init();
 await jobManager.init();
 chrome.start();
 
@@ -119,10 +123,10 @@ const toolDefinitions = [
     inputSchema: { url: z.string().min(1) }, annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
   },
   {
-    name: "run_command", title: "Run a command", description: "Run a bounded, non-interactive PowerShell or CMD command as the logged-in Windows user. Interactive programs such as the Codex TUI are unsupported; use non-interactive commands such as codex exec.",
+    name: "run_command", title: "Run a command", description: "Run a bounded, non-interactive shell command (PowerShell/CMD on Windows; bash/sh/pwsh on Linux) as the logged-in user. Interactive programs such as the Codex TUI are unsupported; use non-interactive commands such as codex exec.",
     inputSchema: {
-      shell: z.enum(["powershell", "cmd"]).default("powershell"), command: z.string().min(1).max(20000),
-      cwd: z.string().optional().describe("Existing local working directory. Defaults to the Windows user profile."),
+      shell: z.enum(SUPPORTED_SHELLS).default(DEFAULT_SHELL), command: z.string().min(1).max(20000),
+      cwd: z.string().optional().describe("Existing local working directory. Defaults to the current user's home directory."),
       timeout_ms: z.number().int().min(100).max(300000).default(60000), max_output_chars: z.number().int().min(1000).max(500000).default(100000),
     },
     annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
@@ -159,7 +163,7 @@ async function audit(name, args, ok, detail = '', timing = {}) {
   const context = requestContext.getStore() || {};
   const event = {
     timestamp: new Date().toISOString(), transport: 'streamable-http', session_id: null,
-    request_id: context.requestId || null, source: context.source || 'loopback', tool: name,
+    request_id: context.requestId || null, source: context.source || 'loopback', auth_mode: context.authMode || 'none', tool: name,
     arguments: sanitizedArgs(name, args), ok, detail, chrome_state: chrome.status, chrome_reconnects: chrome.reconnects, ...timing,
   };
   try { await auditLog.write(JSON.stringify(event) + '\n'); }
@@ -180,8 +184,8 @@ async function callTool(name, args = {}, signal, timing) {
   }
   if (name === "focus_window" && !args.handle && !args.title_contains) throw new Error("Either handle or title_contains is required.");
   if (name === "launch_application") {
-    const executable = path.win32.basename(String(args.path || "")).toLowerCase().replace(/\.exe$/, "");
-    const blocked = new Set(["cmd", "powershell", "pwsh", "wt", "wsl", "bash", "sh", "python", "python3", "py", "node", "deno", "bun", "ruby", "perl", "wscript", "cscript", "mshta", "rundll32", "reg", "regedit"]);
+    const executable = path.posix.basename(String(args.path || "").replaceAll("\\", "/")).toLowerCase().replace(/\.exe$/, "");
+    const blocked = new Set(["cmd", "powershell", "pwsh", "wt", "wsl", "bash", "sh", "zsh", "dash", "fish", "python", "python3", "py", "node", "deno", "bun", "ruby", "perl", "wscript", "cscript", "mshta", "rundll32", "reg", "regedit"]);
     if (blocked.has(executable)) throw new Error(`Launching command or script interpreters is blocked: ${executable}`);
   }
 
@@ -309,6 +313,7 @@ function healthSnapshot() {
   return {
     ok: !shuttingDown && components.audit.healthy && components.command.healthy, server: SERVER.name, version: SERVER.version, pid: process.pid,
     transport: 'streamable-http-stateless', sessions: 0, chrome_devtools_tools: chrome.tools.length,
+    auth: authManager.state,
     degraded: degradedComponents.length > 0, degraded_components: degradedComponents, components,
     chrome: chromeState, desktop_worker: desktopState, queues: { desktop: desktopQueueState, command: commandQueueState }, audit_healthy: auditLog.healthy,
     uptime_ms: Date.now() - startedAt,
@@ -317,14 +322,17 @@ function healthSnapshot() {
 
 const app = createMcpExpressApp({
   host: HOST,
-  allowedHosts: [...new Set(["127.0.0.1", "localhost", "[::1]", ...EXTRA_ALLOWED_HOSTS])],
+  allowedHosts: [...new Set(["127.0.0.1", "localhost", "[::1]", ...(authConfig.publicHost ? [authConfig.publicHost] : []), ...EXTRA_ALLOWED_HOSTS])],
 });
 
 app.get("/healthz", (_req, res) => {
   res.json(healthSnapshot());
 });
 
-app.post("/mcp", async (req, res) => {
+authManager.mount(app);
+const requireMcpAuth = authManager.middleware();
+
+app.post("/mcp", requireMcpAuth, async (req, res) => {
   const disconnected = new AbortController();
   const onClose = () => { if (!res.writableFinished) disconnected.abort(); };
   res.once('close', onClose);
@@ -333,7 +341,7 @@ app.post("/mcp", async (req, res) => {
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
   try {
     await server.connect(transport);
-    const context = { requestId: randomUUID(), sessionId: null, source: req.socket.remoteAddress || "loopback", signal: disconnected.signal };
+    const context = { requestId: randomUUID(), sessionId: null, source: req.socket.remoteAddress || "loopback", authMode: req.mcpAuth?.mode || 'none', signal: disconnected.signal };
     const body = normalizeConnectorToolNames(req.body);
     await requestContext.run(context, () => transport.handleRequest(req, res, body));
   } catch (error) {
@@ -348,7 +356,7 @@ app.post("/mcp", async (req, res) => {
 });
 
 for (const method of ["get", "delete"]) {
-  app[method]("/mcp", (_req, res) => {
+  app[method]("/mcp", requireMcpAuth, (_req, res) => {
     jsonRpcError(res, 405, "Method not allowed for stateless Streamable HTTP.");
   });
 }

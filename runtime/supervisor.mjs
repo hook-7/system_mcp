@@ -2,19 +2,21 @@ import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { ROOT, startJobGuard, terminateProcessTree } from '../src/core/processes.mjs';
 import { RotatingLog } from '../src/core/rotating-log.mjs';
-import { SERVER_ENTRY } from '../src/paths.mjs';
+import { IS_WINDOWS, SERVER_ENTRY, defaultDataDir } from '../src/paths.mjs';
 import { httpPort, loadTunnelConfig, tunnelError } from '../src/core/tunnel-config.mjs';
 import { readUserEnvironment, tunnelClientPath, tunnelInvocation } from '../src/core/tunnel-client.mjs';
 import { pause, supervise } from '../src/core/service-supervisor.mjs';
 
-const logDir = process.env.WINDOWS_COMPUTER_LOG_DIR || path.join(process.env.LOCALAPPDATA || ROOT, 'OpenAI', 'windows-computer-control');
+const logDir = process.env.WINDOWS_COMPUTER_LOG_DIR || defaultDataDir();
 const logger = new RotatingLog(path.join(logDir, 'service.log'));
 const parentPid = process.ppid;
 const stopping = new AbortController();
 const log = event => logger.write(`${new Date().toISOString()} ${JSON.stringify(event)}\n`);
 
 export function launch(executable, args, env = process.env) {
-  const child = spawn(executable, args, { cwd: ROOT, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env });
+  const detached = !IS_WINDOWS;
+  const child = spawn(executable, args, { cwd: ROOT, detached, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env });
+  if (detached && child.pid) child._pgid = child.pid;
   // Do not persist raw child output: tunnel/Chrome diagnostics can include secrets.
   child.stdout.resume(); child.stderr.resume();
   child.outcome = new Promise(resolve => {
@@ -51,11 +53,18 @@ async function main() {
   const config = await loadTunnelConfig();
   const keyNames = config.tunnels.map(entry => entry.apiKeyEnv);
   const userEnv = await readUserEnvironment(config.tunnels.filter(entry => entry.enabled).map(entry => entry.apiKeyEnv));
-  const browserEnv = await readUserEnvironment(['WINDOWS_COMPUTER_CHROME_DEVTOOLS_COMMAND', 'WINDOWS_COMPUTER_CHROME_DEVTOOLS_ARGS', 'WINDOWS_COMPUTER_VNC_URL', 'WINDOWS_COMPUTER_VNC_BROWSER_PATH']);
+  const serverEnv = await readUserEnvironment([
+    'WINDOWS_COMPUTER_CHROME_DEVTOOLS_COMMAND', 'WINDOWS_COMPUTER_CHROME_DEVTOOLS_ARGS',
+    'WINDOWS_COMPUTER_VNC_URL', 'WINDOWS_COMPUTER_VNC_BROWSER_PATH',
+    'WINDOWS_COMPUTER_HTTP_ALLOWED_HOSTS', 'WINDOWS_COMPUTER_PUBLIC_URL',
+    'WINDOWS_COMPUTER_BEARER_TOKEN', 'WINDOWS_COMPUTER_OAUTH_CLIENT_ID',
+    'WINDOWS_COMPUTER_OAUTH_CLIENT_SECRET', 'WINDOWS_COMPUTER_OAUTH_ADMIN_PASSWORD',
+    'WINDOWS_COMPUTER_OAUTH_REDIRECT_URIS',
+  ]);
   await startJobGuard();
   await log({ event: 'supervisor_starting', profiles: config.tunnels.filter(entry => entry.enabled).map(entry => entry.profile) });
   await supervise({ tunnels: config.tunnels, signal: stopping.signal, log, stopChild: terminateProcessTree,
-    launchServer: () => launch(process.execPath, [SERVER_ENTRY], { ...process.env, ...browserEnv }), waitForServer: waitForHealth,
+    launchServer: () => launch(process.execPath, [SERVER_ENTRY], { ...process.env, ...serverEnv }), waitForServer: waitForHealth,
     launchTunnel: entry => {
       const invocation = tunnelInvocation(entry, { userEnv, keyNames });
       return launch(tunnelClientPath(), invocation.args, invocation.env);

@@ -1,0 +1,55 @@
+# Example Nginx site configuration for exposing the local MCP server to Gemini Enterprise.
+# Replace mcp.example.com and TLS certificate paths with your own domain & Let's Encrypt certs.
+# Assumes frp or SSH reverse tunnel forwards VPS 127.0.0.1:8765 -> WSL 127.0.0.1:8765.
+
+server {
+    listen 443 ssl http2;
+    server_name mcp.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/mcp.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/mcp.example.com/privkey.pem;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+
+    # Keep /healthz private; do NOT expose it publicly.
+    location = /healthz {
+        return 404;
+    }
+
+    # OAuth 2.0 discovery & handshake endpoints (required by Gemini Enterprise)
+    location ^~ /.well-known/ {
+        proxy_pass http://127.0.0.1:8765;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }
+
+    location ^~ /oauth/ {
+        proxy_pass http://127.0.0.1:8765;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }
+
+    # Streamable HTTP MCP endpoint
+    location = /mcp {
+        proxy_pass http://127.0.0.1:8765;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Connection "";
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+
+        # Required for Streamable HTTP (SSE) & long-running MCP tool calls
+        proxy_buffering off;
+        proxy_cache off;
+        chunked_transfer_encoding on;
+        proxy_read_timeout 360s;
+        proxy_send_timeout 360s;
+    }
+
+    location / {
+        return 404;
+    }
+}

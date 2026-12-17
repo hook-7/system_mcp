@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { powershell, psArgs, terminateProcessTree } from './processes.mjs';
-import { RUNTIME_DIR } from '../paths.mjs';
+import { IS_WINDOWS, RUNTIME_DIR } from '../paths.mjs';
 import { failure } from './task-queue.mjs';
 
 export class DesktopWorker {
@@ -16,7 +16,11 @@ export class DesktopWorker {
     if (this.starting) return this.starting;
     if (this.child) return;
     this.starting = new Promise((resolve, reject) => {
-      const child = spawn(powershell, [...psArgs, '-File', path.join(RUNTIME_DIR, 'control.ps1'), '-Worker'], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+      const detached = !IS_WINDOWS;
+      const child = IS_WINDOWS
+        ? spawn(powershell, [...psArgs, '-File', path.join(RUNTIME_DIR, 'control.ps1'), '-Worker'], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] })
+        : spawn(process.execPath, [path.join(RUNTIME_DIR, 'control-linux.mjs')], { detached, stdio: ['pipe', 'pipe', 'pipe'] });
+      if (detached && child.pid) child._pgid = child.pid;
       this.child = child; this.restarts++;
       let buffer = '', ready = false;
       const timer = setTimeout(() => { this.recordFailure('DESKTOP_START_TIMEOUT'); reject(failure('DESKTOP_START_TIMEOUT')); void this.reset(); }, 15_000);

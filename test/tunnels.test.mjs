@@ -81,6 +81,14 @@ test('Windows credential reader accepts single-name and multi-name JSON arrays w
   assert.deepEqual(await readUserEnvironment(['CONTROL_TEST_ABSENT_A_61E2', 'CONTROL_TEST_ABSENT_B_61E2']), {});
 });
 
+test('Linux credential reader loads requested keys from operator env file when present', { skip: process.platform === 'win32' }, async t => {
+  const { dir } = await sandbox(t);
+  const envFile = path.join(dir, 'env');
+  await writeFile(envFile, '# comment\nALPHA_KEY=from-file\nQUOTED_KEY="quoted-value"\nOTHER=ignored\n', 'utf8');
+  const loaded = await readUserEnvironment(['ALPHA_KEY', 'QUOTED_KEY', 'MISSING_KEY'], { WINDOWS_COMPUTER_ENV_FILE: envFile });
+  assert.deepEqual(loaded, { ALPHA_KEY: 'from-file', QUOTED_KEY: 'quoted-value' });
+});
+
 function fakeClient({ failDoctor = false } = {}) {
   return async (args, settings) => {
     const value = name => args[args.indexOf(name) + 1];

@@ -1,0 +1,19 @@
+# Example Caddyfile for exposing the local MCP server with automatic Let's Encrypt HTTPS.
+# Replace mcp.example.com with your domain.
+# Assumes frp or SSH reverse tunnel forwards VPS 127.0.0.1:8765 -> WSL 127.0.0.1:8765.
+
+mcp.example.com {
+    @allowed path /mcp /.well-known/* /oauth/*
+    handle @allowed {
+        reverse_proxy 127.0.0.1:8765 {
+            flush_interval -1
+            header_up Host {host}
+            header_up X-Forwarded-Proto https
+        }
+    }
+
+    # Block /healthz and all other paths on the public internet
+    handle {
+        respond 404
+    }
+}

@@ -3,12 +3,13 @@ import { createReadStream } from 'node:fs';
 import { mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import readline from 'node:readline';
+import { defaultHomeDir } from '../paths.mjs';
 import { failure } from './task-queue.mjs';
 
 const DEFAULT_IGNORES = ['.git/**', 'node_modules/**', '.validation/**'];
 
 function slash(value) { return value.replaceAll('\\', '/'); }
-function resolveRoot(root) { return path.resolve(root || process.env.USERPROFILE || process.cwd()); }
+function resolveRoot(root) { return path.resolve(root || defaultHomeDir()); }
 function resolveInside(root, relative = '.') {
   const base = resolveRoot(root);
   const target = path.resolve(base, relative);

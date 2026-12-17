@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import { PROJECT_ROOT } from '../../src/paths.mjs';
+import { DEFAULT_SHELL, GIT_EXECUTABLE, IS_WINDOWS, PROJECT_ROOT } from '../../src/paths.mjs';
 
 // Local HTTP validation, deliberately not a ChatGPT-originated Tunnel claim.
 const outputDir = path.join(PROJECT_ROOT, '.validation');
@@ -30,7 +30,7 @@ const call = async (name, args) => {
   return JSON.parse(result.content[0].text);
 };
 const git = (...args) => {
-  const result = spawnSync('git.exe', ['-c', `safe.directory=${repository}`, '-C', repository, ...args], { encoding: 'utf8', windowsHide: true });
+  const result = spawnSync(GIT_EXECUTABLE, ['-c', `safe.directory=${repository}`, '-C', repository, ...args], { encoding: 'utf8', windowsHide: true });
   assert.equal(result.status, 0, result.stderr);
 };
 try {
@@ -52,8 +52,10 @@ try {
   await connect();
   report.tools = (await client.listTools()).tools.map(tool => tool.name);
   if (external) {
-    const directory = repository.replaceAll("'", "''");
-    const created = await call('run_command', { command: `[IO.Directory]::CreateDirectory('${directory}') | Out-Null; git -C '${directory}' init`, timeout_ms: 10000 });
+    const createCommand = IS_WINDOWS
+      ? `[IO.Directory]::CreateDirectory('${repository.replaceAll("'", "''")}') | Out-Null; git -C '${repository.replaceAll("'", "''")}' init`
+      : `mkdir -p '${repository.replaceAll("'", "'\\''")}' && git -C '${repository.replaceAll("'", "'\\''")}' init`;
+    const created = await call('run_command', { command: createCommand, timeout_ms: 10000 });
     assert.equal(created.exit_code, 0);
   }
   await writeFile(path.join(repository, 'calc.mjs'), 'export const multiply = (a, b) => a + b;\n');
@@ -67,9 +69,11 @@ try {
   await call('project_context', { cwd: repository });
   await call('apply_patch', { root: repository, operations: [{ action: 'update', path: 'calc.mjs', expected_sha256: before.version.sha256,
     edits: [{ old_text: 'a + b', new_text: 'a * b' }] }] });
-  const nodePath = process.execPath.replaceAll("'", "''");
-  const job = await call('start_job', { cwd: repository, shell: 'powershell', timeout_ms: 360000,
-    command: `Write-Output 'started'; Start-Sleep -Seconds ${delay}; & '${nodePath}' test.mjs; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; Set-Content result.txt 'verified'`, artifacts: ['result.txt'] });
+  const jobCommand = IS_WINDOWS
+    ? `Write-Output 'started'; Start-Sleep -Seconds ${delay}; & '${process.execPath.replaceAll("'", "''")}' test.mjs; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; Set-Content result.txt 'verified'`
+    : `echo started; sleep ${delay}; '${process.execPath.replaceAll("'", "'\\''")}' test.mjs && printf 'verified\\n' > result.txt`;
+  const job = await call('start_job', { cwd: repository, shell: DEFAULT_SHELL, timeout_ms: 360000,
+    command: jobCommand, artifacts: ['result.txt'] });
   report.job_id = job.id;
   await client.close(); client = null;
   console.log(JSON.stringify({ stage: 'disconnected', job_id: job.id, seconds: delay }));

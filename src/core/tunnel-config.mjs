@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
-import { PROJECT_ROOT } from '../paths.mjs';
+import { defaultDataDir } from '../paths.mjs';
 
 export function tunnelError(code) { return Object.assign(new Error(code), { code }); }
 export function httpPort(env = process.env) {
@@ -9,8 +9,7 @@ export function httpPort(env = process.env) {
   return port;
 }
 export function configPath(env = process.env) {
-  return path.resolve(env.WINDOWS_COMPUTER_TUNNELS_CONFIG || path.join(
-    env.LOCALAPPDATA || PROJECT_ROOT, 'OpenAI', 'windows-computer-control', 'tunnels.json'));
+  return path.resolve(env.WINDOWS_COMPUTER_TUNNELS_CONFIG || path.join(defaultDataDir(env), 'tunnels.json'));
 }
 export function legacyTunnel(env = process.env) {
   return { profile: env.WINDOWS_COMPUTER_TUNNEL_PROFILE || 'windows-computer-control',
